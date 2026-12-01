@@ -4,8 +4,11 @@
 // ("Bucketfold!<SID>!<profile id>"), own state database and queue. A profile that fails to
 // mount (no keys, bad endpoint) is reported and does not stop the others.
 
+#include <atomic>
+#include <condition_variable>
 #include <functional>
 #include <map>
+#include <thread>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -45,6 +48,8 @@ public:
 
     std::vector<MountState> States();
     void RetryNow();  // all mounts: retry queued operations now
+    void SetPaused(bool paused);  // all mounts, including ones mounted later
+    bool IsPaused() const { return paused_; }
 
     // --- shared with the CLI (profile add/remove)
     static std::wstring LocalPathFor(const config::Profile& profile);  // resolves the default
@@ -63,9 +68,16 @@ private:
         std::unique_ptr<cfapi::CloudProvider> provider;
         std::string error;
     };
+    void StatusLoop();
+
     StorageFactory factory_;
     std::mutex mutex_;
     std::map<std::string, Mount_> mounts_;
+    std::atomic<bool> paused_{false};
+    // Publishes each provider's status to Explorer every 2 s.
+    std::thread statusThread_;
+    std::condition_variable statusCv_;
+    bool stopping_ = false;
 };
 
 }  // namespace bf

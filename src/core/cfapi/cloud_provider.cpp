@@ -185,6 +185,7 @@ struct CloudProvider::Impl {
 
     CF_CONNECTION_KEY connectionKey{};
     bool connected = false;
+    CF_SYNC_PROVIDER_STATUS publishedStatus = CF_PROVIDER_STATUS_DISCONNECTED;
 
     std::mutex activeMutex;
     std::map<LONGLONG, std::shared_ptr<std::atomic<bool>>> active;  // TransferKey -> cancel flag
@@ -234,6 +235,27 @@ struct CloudProvider::Impl {
 
     void FetchData(const Request& r, int64_t offset, int64_t length);
     void FetchPlaceholders(const Request& r);
+
+    // One folder level, listed and turned into CF_PLACEHOLDER_CREATE_INFO (which point into
+    // `entries`, so the listing stays on the heap and is never copied).
+    struct FolderListing {
+        struct Entry {
+            std::wstring name;
+            std::vector<uint8_t> identity;
+            bool isDirectory;
+            LARGE_INTEGER time;
+            const storage::ObjectInfo* object;  // files only, points into `files`
+        };
+        std::string prefix;
+        std::vector<storage::ObjectInfo> files;
+        std::vector<std::string> dirs;
+        std::vector<Entry> entries;
+        std::vector<CF_PLACEHOLDER_CREATE_INFO> infos;
+        size_t skipped = 0;
+    };
+    Result<std::unique_ptr<FolderListing>> ListFolder(const std::string& prefix, const std::atomic<bool>* cancelled);
+    void RecordPopulated(const FolderListing& listing);
+    Status PopulateNow(const std::wstring& relativeDir);
 
     // --- static callbacks (platform threads) ---
 
@@ -411,88 +433,68 @@ void CloudProvider::Impl::FetchData(const Request& r, int64_t requiredOffset, in
     TransferData(r, nullptr, failFrom, std::max<int64_t>(end - failFrom, 1), status);
 }
 
-void CloudProvider::Impl::FetchPlaceholders(const Request& r) {
-    // Directories we created carry their prefix in the identity; the sync root itself has none.
-    std::string prefix;
-    if (!r.identity.empty()) {
-        const auto id = DecodeIdentity(r.identity.data(), r.identity.size());
-        if (!id || !id->isDirectory) {
-            LogError("populate: directory has no valid identity: " + WideToUtf8(r.path));
-            TransferPlaceholders(r, nullptr, 0, STATUS_CLOUD_FILE_METADATA_CORRUPT);
-            return;
-        }
-        prefix = id->key;
-    }
-
-    std::vector<storage::ObjectInfo> files;
-    std::vector<std::string> dirs;
+Result<std::unique_ptr<CloudProvider::Impl::FolderListing>> CloudProvider::Impl::ListFolder(
+    const std::string& prefix, const std::atomic<bool>* cancelled) {
+    auto listing = std::make_unique<FolderListing>();
+    listing->prefix = prefix;
     storage::ListRequest list{prefix, "/", {}, 1000};
     do {
-        if (r.cancelled->load()) return;
+        if (cancelled && cancelled->load()) return Error{ErrorKind::Cancelled, "listing cancelled"};
         auto page = storage->List(list);
         if (!page) {
             LogError("listing '" + prefix + "' failed: " + page.error().ToString());
-            TransferPlaceholders(r, nullptr, 0, ToNtStatus(page.error()));
-            return;
+            return std::move(page).error();
         }
-        files.insert(files.end(), page->objects.begin(), page->objects.end());
-        dirs.insert(dirs.end(), page->commonPrefixes.begin(), page->commonPrefixes.end());
+        listing->files.insert(listing->files.end(), page->objects.begin(), page->objects.end());
+        listing->dirs.insert(listing->dirs.end(), page->commonPrefixes.begin(), page->commonPrefixes.end());
         list.continuationToken = page->isTruncated ? page->nextContinuationToken : std::string{};
     } while (!list.continuationToken.empty());
 
     // Build all entries first: CF_PLACEHOLDER_CREATE_INFO points into names/identities, so those
-    // must not move until CfExecute returns.
-    struct Entry {
-        std::wstring name;
-        std::vector<uint8_t> identity;
-        bool isDirectory;
-        LARGE_INTEGER time;
-        const storage::ObjectInfo* object;  // files only
-    };
-    std::vector<Entry> entries;
-    entries.reserve(dirs.size() + files.size());
+    // must not move until the placeholders are created (the listing lives on the heap for that).
+    auto& entries = listing->entries;
+    entries.reserve(listing->dirs.size() + listing->files.size());
     std::set<std::wstring> seen;  // NTFS names are case-insensitive: "A.txt" and "a.txt" collide
-    size_t skipped = 0;
 
     auto add = [&](std::string_view segment, const std::string& key, bool isDir, const storage::ObjectInfo* object) {
         auto name = KeySegmentToFileName(segment);
         if (!name) {
             LogWarn("skipping '" + key + "': not a valid Windows file name");
-            ++skipped;
+            ++listing->skipped;
             return;
         }
         std::wstring upper = *name;
         CharUpperBuffW(upper.data(), static_cast<DWORD>(upper.size()));
         if (!seen.insert(upper).second) {
             LogWarn("skipping '" + key + "': differs from another entry only by letter case");
-            ++skipped;
+            ++listing->skipped;
             return;
         }
         auto identity = EncodeIdentity({isDir, key, object ? object->etag : std::string{}});
         if (identity.empty()) {
             LogWarn("skipping '" + key + "': key too long for a placeholder identity");
-            ++skipped;
+            ++listing->skipped;
             return;
         }
-        entries.push_back({std::move(*name), std::move(identity), isDir, ToFileTime(object ? object->lastModified : TimePoint{}),
-                           object});
+        entries.push_back({std::move(*name), std::move(identity), isDir,
+                           ToFileTime(object ? object->lastModified : TimePoint{}), object});
     };
 
-    for (const auto& d : dirs) {  // "photos/2024/" -> "2024"
+    for (const auto& d : listing->dirs) {  // "photos/2024/" -> "2024"
         if (prefix.empty() && d == sync::kTrashPrefix) continue;  // the bucket trash is not shown
         std::string_view segment = std::string_view(d).substr(prefix.size());
         if (!segment.empty() && segment.back() == '/') segment.remove_suffix(1);
         add(segment, d, true, nullptr);
     }
-    for (const auto& f : files) {
+    for (const auto& f : listing->files) {
         if (f.key.size() <= prefix.size() || f.key.back() == '/') continue;  // "folder/" marker objects
         add(std::string_view(f.key).substr(prefix.size()), f.key, false, &f);
     }
 
-    std::vector<CF_PLACEHOLDER_CREATE_INFO> infos(entries.size());
+    listing->infos.resize(entries.size());
     for (size_t i = 0; i < entries.size(); ++i) {
-        const Entry& e = entries[i];
-        CF_PLACEHOLDER_CREATE_INFO& c = infos[i];
+        const auto& e = entries[i];
+        CF_PLACEHOLDER_CREATE_INFO& c = listing->infos[i];
         c.RelativeFileName = e.name.c_str();
         c.FsMetadata.BasicInfo.CreationTime = e.time;
         c.FsMetadata.BasicInfo.LastWriteTime = e.time;
@@ -506,32 +508,92 @@ void CloudProvider::Impl::FetchPlaceholders(const Request& r) {
         // DISABLE_ON_DEMAND_POPULATION, so opening one triggers FETCH_PLACEHOLDERS for it.
         c.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
     }
+    return listing;
+}
 
+void CloudProvider::Impl::RecordPopulated(const FolderListing& listing) {
+    size_t failed = 0, createdDirs = 0;
+    std::vector<sync::ItemState> created;  // base versions for later conflict checks
+    for (size_t i = 0; i < listing.infos.size(); ++i) {
+        const auto& e = listing.entries[i];
+        const HRESULT result = listing.infos[i].Result;
+        if (e.isDirectory) ++createdDirs;
+        if (SUCCEEDED(result)) {
+            if (const auto* o = e.object) created.push_back({o->key, o->etag, o->size, o->lastModified, sync::ItemStatus::InSync});
+        } else if (result != HRESULT_FROM_WIN32(ERROR_FILE_EXISTS) && result != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
+            LogWarn("placeholder '" + WideToUtf8(e.name) + "' failed: " + Hex(result));
+            ++failed;
+        }
+    }
+    if (db && !created.empty()) LogIfFailed(db->UpsertItems(created), "sync state");
+    const std::string& prefix = listing.prefix;
+    LogInfo("populated '" + (prefix.empty() ? std::string("/") : prefix) + "': " + std::to_string(createdDirs) +
+            " folder(s), " + std::to_string(listing.entries.size() - createdDirs) + " file(s)" +
+            (listing.skipped ? ", " + std::to_string(listing.skipped) + " skipped" : "") +
+            (failed ? ", " + std::to_string(failed) + " failed" : ""));
+}
+
+void CloudProvider::Impl::FetchPlaceholders(const Request& r) {
+    // Directories we created carry their prefix in the identity; the sync root itself has none.
+    std::string prefix;
+    if (!r.identity.empty()) {
+        const auto id = DecodeIdentity(r.identity.data(), r.identity.size());
+        if (!id || !id->isDirectory) {
+            LogError("populate: directory has no valid identity: " + WideToUtf8(r.path));
+            TransferPlaceholders(r, nullptr, 0, STATUS_CLOUD_FILE_METADATA_CORRUPT);
+            return;
+        }
+        prefix = id->key;
+    }
+    auto listing = ListFolder(prefix, r.cancelled.get());
+    if (!listing) {
+        if (listing.error().kind != ErrorKind::Cancelled) TransferPlaceholders(r, nullptr, 0, ToNtStatus(listing.error()));
+        return;
+    }
     if (r.cancelled->load()) return;
+    auto& infos = (*listing)->infos;
     const HRESULT hr = TransferPlaceholders(r, infos.data(), static_cast<DWORD>(infos.size()), STATUS_SUCCESS);
     if (FAILED(hr)) {
         LogError("populate '" + prefix + "': CfExecute(TRANSFER_PLACEHOLDERS) failed " + Hex(hr));
         return;
     }
-    size_t failed = 0, createdDirs = 0;
-    std::vector<sync::ItemState> created;  // base versions for later conflict checks
-    for (size_t i = 0; i < infos.size(); ++i) {
-        if (entries[i].isDirectory) ++createdDirs;
-        if (SUCCEEDED(infos[i].Result)) {
-            if (const auto* o = entries[i].object) {
-                created.push_back({o->key, o->etag, o->size, o->lastModified, sync::ItemStatus::InSync});
-            }
-        } else if (infos[i].Result != HRESULT_FROM_WIN32(ERROR_FILE_EXISTS) &&
-                   infos[i].Result != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
-            LogWarn("placeholder '" + WideToUtf8(entries[i].name) + "' failed: " + Hex(infos[i].Result));
-            ++failed;
-        }
+    RecordPopulated(**listing);
+}
+
+Status CloudProvider::Impl::PopulateNow(const std::wstring& relativeDir) {
+    // The platform does not send FETCH_PLACEHOLDERS for enumerations by the provider's own
+    // process (observed: our FindFirstFile of a never-opened folder returned it empty), so when
+    // we need a folder's contents ourselves (pinning) we create the placeholders directly and
+    // then mark the folder as fully populated.
+    const std::wstring dir = relativeDir.empty() ? root : root + L"\\" + relativeDir;
+    HANDLE h = CreateFileW(dir.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return Error{ErrorKind::Internal, "cannot open " + WideToUtf8(dir)};
+    const auto id = ReadIdentity(h);
+    if (!id || !id->isDirectory) {
+        CloseHandle(h);
+        return Error{ErrorKind::Internal, "folder has no identity: " + WideToUtf8(dir)};
     }
-    if (db && !created.empty()) LogIfFailed(db->UpsertItems(created), "sync state");
-    LogInfo("populated '" + (prefix.empty() ? std::string("/") : prefix) + "': " + std::to_string(createdDirs) +
-            " folder(s), " + std::to_string(entries.size() - createdDirs) + " file(s)" +
-            (skipped ? ", " + std::to_string(skipped) + " skipped" : "") +
-            (failed ? ", " + std::to_string(failed) + " failed" : ""));
+    auto listing = ListFolder(id->key, nullptr);
+    if (!listing) {
+        CloseHandle(h);
+        return std::move(listing).error();
+    }
+    auto& infos = (*listing)->infos;
+    DWORD processed = 0;
+    HRESULT hr = infos.empty() ? S_OK
+                               : CfCreatePlaceholders(dir.c_str(), infos.data(), static_cast<DWORD>(infos.size()),
+                                                      CF_CREATE_FLAG_NONE, &processed);
+    if (SUCCEEDED(hr)) {
+        const auto identity = EncodeIdentity(*id);  // passed again so it is certainly kept
+        hr = CfUpdatePlaceholder(h, nullptr, identity.data(), static_cast<DWORD>(identity.size()), nullptr, 0,
+                                 CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION, nullptr, nullptr);
+    }
+    CloseHandle(h);
+    RecordPopulated(**listing);
+    if (FAILED(hr)) return Error{ErrorKind::Internal, "populating " + WideToUtf8(dir) + " failed " + Hex(hr)};
+    return {};
 }
 
 CloudProvider::CloudProvider(std::wstring syncRootPath, std::shared_ptr<storage::IStorageProvider> storage,
@@ -600,7 +662,9 @@ Status CloudProvider::Connect() {
             }
         });
     }
-    m.tracker = std::make_unique<LocalChangeTracker>(m.root, [&m](const sync::Op& op) { m.Enqueue(op); });
+    m.tracker = std::make_unique<LocalChangeTracker>(
+        m.root, [&m](const sync::Op& op) { m.Enqueue(op); },
+        [&m](const std::wstring& relativeDir) { return m.PopulateNow(relativeDir); });
     return m.tracker->Start();
 }
 
@@ -628,8 +692,34 @@ void CloudProvider::RetryNow() {
 }
 
 ProviderStatus CloudProvider::GetStatus() {
-    if (!impl_->db) return {};
-    return {impl_->db->PendingCount(), impl_->db->Failed().size()};
+    if (!impl_->db || !impl_->queue) return {};
+    return {impl_->db->PendingCount(), impl_->db->Failed().size(), impl_->queue->IsPaused(), impl_->queue->IsOffline(),
+            impl_->queue->LastError()};
+}
+
+void CloudProvider::SetPaused(bool paused) {
+    if (impl_->queue) impl_->queue->SetPaused(paused);
+}
+
+void CloudProvider::PublishStatus() {
+    Impl& m = *impl_;
+    if (!m.connected) return;
+    const ProviderStatus s = GetStatus();
+    CF_SYNC_PROVIDER_STATUS status = CF_PROVIDER_STATUS_IDLE;
+    if (s.offline) {
+        status = CF_PROVIDER_STATUS_CONNECTIVITY_LOST;
+    } else if (s.failedOperations > 0) {
+        status = CF_PROVIDER_STATUS_ERROR;
+    } else if (s.pendingOperations > 0 && !s.paused) {
+        status = CF_PROVIDER_STATUS_SYNC_INCREMENTAL;
+    }
+    if (status == m.publishedStatus) return;
+    const HRESULT hr = CfUpdateSyncProviderStatus(m.connectionKey, status);
+    if (FAILED(hr)) {
+        LogDebug("CfUpdateSyncProviderStatus failed " + Hex(hr));
+        return;
+    }
+    m.publishedStatus = status;
 }
 
 }  // namespace bf::cfapi

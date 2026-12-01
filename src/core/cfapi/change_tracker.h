@@ -24,8 +24,10 @@ namespace bf::cfapi {
 
 class LocalChangeTracker {
 public:
-    // syncRoot: normalized path of the connected sync root.
-    LocalChangeTracker(std::wstring syncRoot, std::function<void(const sync::Op&)> enqueue);
+    // syncRoot: normalized path of the connected sync root. populate fills a never-listed folder
+    // (needed for pinned folders: our own enumerations do not trigger FETCH_PLACEHOLDERS).
+    LocalChangeTracker(std::wstring syncRoot, std::function<void(const sync::Op&)> enqueue,
+                       std::function<Status(const std::wstring& relativeDir)> populate);
     ~LocalChangeTracker();
     LocalChangeTracker(const LocalChangeTracker&) = delete;
     LocalChangeTracker& operator=(const LocalChangeTracker&) = delete;

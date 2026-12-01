@@ -33,6 +33,9 @@ struct ProviderOptions {
 struct ProviderStatus {
     size_t pendingOperations = 0;
     size_t failedOperations = 0;
+    bool paused = false;
+    bool offline = false;    // the queue is retrying network errors
+    std::string lastError;   // of the last failed attempt, empty after a success
 };
 
 class CloudProvider {
@@ -48,6 +51,10 @@ public:
     ProviderStatus GetStatus();
     // Retry queued operations now instead of waiting out their backoff ("Sync now").
     void RetryNow();
+    void SetPaused(bool paused);
+    // Tells Explorer what the provider is doing (idle / syncing / offline / error), via
+    // CfUpdateSyncProviderStatus. Cheap; call periodically.
+    void PublishStatus();
 
 private:
     struct Impl;

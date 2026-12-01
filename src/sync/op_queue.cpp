@@ -61,6 +61,31 @@ bool OperationQueue::IsIdle() {
     return !busy_ && db_.PendingCount() == 0;
 }
 
+void OperationQueue::SetPaused(bool paused) {
+    {
+        std::lock_guard lock(mutex_);
+        paused_ = paused;
+        woken_ = true;
+    }
+    cv_.notify_all();
+    LogInfo(paused ? "sync paused" : "sync resumed");
+}
+
+bool OperationQueue::IsPaused() {
+    std::lock_guard lock(mutex_);
+    return paused_;
+}
+
+bool OperationQueue::IsOffline() {
+    std::lock_guard lock(mutex_);
+    return offline_;
+}
+
+std::string OperationQueue::LastError() {
+    std::lock_guard lock(mutex_);
+    return lastError_;
+}
+
 void OperationQueue::Run() {
     std::mt19937 rng(std::random_device{}());
     std::uniform_real_distribution<double> random01(0.0, 1.0);
@@ -71,6 +96,11 @@ void OperationQueue::Run() {
             std::unique_lock lock(mutex_);
             if (stop_) return;
             const int64_t now = NowMs();
+            if (paused_) {
+                cv_.wait(lock, [this] { return stop_ || woken_; });
+                woken_ = false;
+                continue;
+            }
             if (!op || op->notBeforeMs > now) {
                 // Nothing to do, or the head is backing off: sleep until it is due or something
                 // new happens (an enqueue or a network change).
@@ -86,6 +116,8 @@ void OperationQueue::Run() {
         {
             std::lock_guard lock(mutex_);
             busy_ = false;
+            offline_ = !result && result.error().kind == ErrorKind::Network;
+            lastError_ = result ? std::string{} : result.error().ToString();
         }
 
         if (result) {

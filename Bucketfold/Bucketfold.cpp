@@ -32,6 +32,8 @@
 #include "core/cfapi/cloud_provider.h"
 #include "core/cfapi/sync_root.h"
 #include "core/mount_manager.h"
+#include "core/storage_factory.h"
+#include "storage/demo_store.h"
 #include "storage/memory_provider.h"
 #include "storage/s3_provider.h"
 #include "storage/winhttp_transport.h"
@@ -146,64 +148,6 @@ std::string ReadLine(const char* prompt, bool hidden) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Demo storage
-
-std::shared_ptr<MemoryStorageProvider> MakeDemoStorage(bool writeDump) {
-    auto s = std::make_shared<MemoryStorageProvider>();
-    s->Add("README.txt",
-           "Welcome to the Bucketfold demo!\r\n\r\n"
-           "Everything in this folder lives in memory inside bucketfold.exe and is downloaded\r\n"
-           "on demand, exactly like objects from a real S3 bucket.\r\n");
-    s->Add("Documents/notes.md", "# Notes\r\n\r\n- Placeholders appear instantly\r\n- Data arrives on open\r\n");
-    s->Add("Documents/Reports/2024/q1.csv", "month,revenue\r\nJan,100\r\nFeb,120\r\nMar,140\r\n");
-    s->Add("Documents/Reports/2024/q2.csv", "month,revenue\r\nApr,150\r\nMay,170\r\nJun,190\r\n");
-    s->Add("Photos/", "");  // a "folder marker" object, as created by S3 web consoles: not shown as a file
-    s->Add("Photos/sunset.txt", "(imagine a sunset here)\r\n");
-    s->Add("Unicode/Привіт, світ.txt", "UTF-8 keys work: Привіт, світ! 你好 🌍\r\n");
-    s->Add("Unicode/bad:name.txt", "Not a valid Windows name, so it is skipped (see the log).");
-    s->Add("Unicode/CON.txt", "Reserved device name, skipped as well.");
-    // Deleted files go to a hidden trash folder in the bucket; this one is long expired and is
-    // purged when the demo mounts.
-    s->Add(".bucketfold-trash/2020-01-01T000000Z/very-old-deleted-file.txt", "deleted in 2020");
-    s->Add(".bucketfold-trash/2099-01-01T000000Z/kept.txt", "a trash entry that is not expired");
-    for (int i = 1; i <= 1500; ++i) {  // more than one ListObjectsV2 page (1000)
-        char name[64];
-        std::snprintf(name, sizeof name, "Many/file-%04d.txt", i);
-        s->Add(name, "This is file number " + std::to_string(i) + "\r\n");
-    }
-    std::string big;
-    big.reserve(32u << 20);
-    for (int block = 0; big.size() < (32u << 20); ++block) {
-        char line[64];
-        const int n = std::snprintf(line, sizeof line, "Bucketfold demo data, line %08d\n", block);
-        big.append(line, static_cast<size_t>(n));
-    }
-    big.resize(32u << 20);
-    s->Add("Big/sample-32MB.txt", std::move(big));
-    s->SetBytesPerSecond(8u << 20);  // 8 MB/s, so the progress bar is visible
-
-    if (writeDump) {
-        // The demo "bucket" lives in memory; after each change write its contents to a text file
-        // so uploads, deletes and renames can be checked from outside.
-        const std::wstring dumpPath = TempDirectory() + L"bucketfold-demo-store.txt";
-        auto* raw = s.get();  // the store owns the callback; a shared_ptr here would be a cycle
-        s->SetOnChange([raw, dumpPath] {
-            std::ofstream out(dumpPath, std::ios::trunc);
-            size_t many = 0;
-            for (const auto& o : raw->Snapshot()) {
-                if (o.key.starts_with("Many/")) {
-                    ++many;
-                    continue;
-                }
-                out << o.size << "\t" << o.etag.substr(0, 8) << "\t" << o.key << "\n";
-            }
-            out << "(+ " << many << " objects under Many/)\n";
-        });
-        std::printf("Demo store contents are written to %s after each change.\n", WideToUtf8(dumpPath).c_str());
-    }
-    return s;
-}
-
 // Demo-only test controls, polled twice a second from %TEMP%\bucketfold-demo\:
 //   offline   if this file exists, the demo "server" is unreachable
 //   edit.txt  contains an object key: the "server" changes that object (as if edited elsewhere)
@@ -272,28 +216,7 @@ private:
 };
 
 // ---------------------------------------------------------------------------------------------
-// Storage for a profile
-
-std::shared_ptr<WinHttpTransport> SharedTransport() {
-    // One WinHTTP session for every profile: connections are pooled per host inside it.
-    static std::shared_ptr<WinHttpTransport> transport = [] {
-        WinHttpOptions options;
-        options.userAgent = L"Bucketfold/" + Utf8ToWide(kVersion);
-        auto t = WinHttpTransport::Create(options);
-        return t ? std::move(*t) : nullptr;
-    }();
-    return transport;
-}
-
-Result<std::shared_ptr<IStorageProvider>> CreateStorage(const config::Profile& p, const config::S3Keys& keys) {
-    if (p.IsDemo()) return std::shared_ptr<IStorageProvider>(MakeDemoStorage(false));
-    auto transport = SharedTransport();
-    if (!transport) return Error{ErrorKind::Network, "WinHTTP is not available"};
-    S3Config c{p.endpoint, p.region, p.bucket, p.pathStyle};
-    auto s3 = S3Provider::Create(std::move(c), {keys.accessKeyId, keys.secretAccessKey, {}}, transport);
-    if (!s3) return std::move(s3).error();
-    return std::shared_ptr<IStorageProvider>(std::move(*s3));
-}
+// Profiles
 
 Result<config::AppConfig> LoadConfig() {
     return config::LoadConfig(config::DefaultConfigPath());
@@ -311,16 +234,6 @@ Result<config::Profile> PickProfile(const config::AppConfig& cfg, const Args& ar
                  cfg.profiles.empty() ? "no profiles yet (see: bucketfold profile add)" : "several profiles: pass --profile <name>"};
 }
 
-Result<std::shared_ptr<IStorageProvider>> StorageFor(const config::Profile& p) {
-    config::S3Keys keys;
-    if (!p.IsDemo()) {
-        auto loaded = config::LoadKeys(p.id);
-        if (!loaded) return std::move(loaded).error();
-        keys = std::move(*loaded);
-    }
-    return CreateStorage(p, keys);
-}
-
 // Asks for keys and checks them against the bucket.
 Result<config::S3Keys> AskKeys(const config::Profile& p, bool check) {
     config::S3Keys keys;
@@ -331,12 +244,9 @@ Result<config::S3Keys> AskKeys(const config::Profile& p, bool check) {
     }
     if (check) {
         std::fputs("Checking the connection... ", stderr);
-        auto storage = CreateStorage(p, keys);
-        if (!storage) return std::move(storage).error();
-        auto page = (*storage)->List({"", "/", {}, 1});
-        if (!page) {
+        if (auto st = TestConnection(p, keys); !st) {
             std::fputs("failed\n", stderr);
-            return std::move(page).error();
+            return std::move(st).error();
         }
         std::fputs("OK\n", stderr);
     }
@@ -500,7 +410,7 @@ config::Profile DemoProfile() {
 }
 
 int CmdMountDemo() {
-    auto store = MakeDemoStorage(true);
+    auto store = storage::MakeDemoStorage(true);
     DemoControl control(store);
     std::printf("Demo controls: create %s\\offline to cut the network; write a key into edit.txt there to\n"
                 "change that object on the \"server\".\n",
@@ -589,7 +499,7 @@ int CmdObject(const std::string& cmd, const Args& args) {
     if (!cfg) return Fail(cfg.error());
     auto profile = PickProfile(*cfg, args);
     if (!profile) return Fail(profile.error());
-    auto storage = StorageFor(*profile);
+    auto storage = CreateStorageWithStoredKeys(*profile);
     if (!storage) return Fail(storage.error());
     const auto& pos = args.positional;
 

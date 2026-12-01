@@ -45,6 +45,8 @@
     <ClCompile Include="config\config.cpp" />
     <ClCompile Include="config\credentials.cpp" />
     <ClCompile Include="core\mount_manager.cpp" />
+    <ClCompile Include="core\storage_factory.cpp" />
+    <ClCompile Include="storage\demo_store.cpp" />
     <ClCompile Include="common\log.cpp" />
     <ClCompile Include="core\cfapi\change_tracker.cpp" />
     <ClCompile Include="core\cfapi\cloud_provider.cpp" />
@@ -73,6 +75,8 @@
     <ClInclude Include="config\config.h" />
     <ClInclude Include="config\credentials.h" />
     <ClInclude Include="core\mount_manager.h" />
+    <ClInclude Include="core\storage_factory.h" />
+    <ClInclude Include="storage\demo_store.h" />
     <ClInclude Include="common\log.h" />
     <ClInclude Include="common\thread_pool.h" />
     <ClInclude Include="core\cfapi\cfapi_include.h" />

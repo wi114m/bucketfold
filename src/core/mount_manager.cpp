@@ -37,7 +37,31 @@ std::wstring ExePath() {
 }  // namespace
 
 MountManager::~MountManager() {
+    {
+        std::lock_guard lock(mutex_);
+        stopping_ = true;
+    }
+    statusCv_.notify_all();
+    if (statusThread_.joinable()) statusThread_.join();
     UnmountAll();
+}
+
+void MountManager::StatusLoop() {
+    std::unique_lock lock(mutex_);
+    while (!stopping_) {
+        for (auto& [id, m] : mounts_) {
+            if (m.provider) m.provider->PublishStatus();
+        }
+        statusCv_.wait_for(lock, std::chrono::seconds(2), [this] { return stopping_; });
+    }
+}
+
+void MountManager::SetPaused(bool paused) {
+    paused_ = paused;
+    std::lock_guard lock(mutex_);
+    for (auto& [id, m] : mounts_) {
+        if (m.provider) m.provider->SetPaused(paused);
+    }
 }
 
 std::wstring MountManager::DataDirectory() {
@@ -115,9 +139,11 @@ Status MountManager::Mount(const config::Profile& profile) {
     auto provider = std::make_unique<cfapi::CloudProvider>(LocalPathFor(profile), std::move(*storage), options);
     if (auto st = provider->Connect(); !st) return fail(std::move(st).error());
 
+    if (paused_) provider->SetPaused(true);
     LogInfo("mounted profile '" + profile.name + "' at " + WideToUtf8(LocalPathFor(profile)));
     std::lock_guard lock(mutex_);
     mounts_[profile.id] = Mount_{profile, std::move(provider), {}};
+    if (!statusThread_.joinable()) statusThread_ = std::thread([this] { StatusLoop(); });
     return {};
 }
 

@@ -7,13 +7,29 @@ icons and an entry in the navigation pane.
 Built directly on the Windows **Cloud Files API** (`cfapi`) and **WinHTTP**, with no kernel driver,
 no WinFsp and no AWS SDK.
 
-> **Status:** early development (stage 5). Several buckets at once, each its own folder; keys in
-> Windows Credential Manager; two-way sync through a persistent queue that works offline;
-> conflicts never overwrite anything. Not yet: a tray app (run from a console for now), and
-> noticing changes made on the server to folders that are already open (a changed file is
-> refreshed when it is opened).
+> **Status:** early development (stage 6). Tray app with settings; several buckets at once, each
+> its own folder; keys in Windows Credential Manager; two-way sync through a persistent queue
+> that works offline; conflicts never overwrite anything; "Always keep on this device" and
+> "Free up space". Not yet: an installer, and noticing changes made on the server to folders
+> that are already open (a changed file is refreshed when it is opened).
 
-## Setting up
+## The tray app
+
+`BucketfoldTray.exe` runs in the background and keeps every profile's folder working. Its
+notification-area icon shows the state (up to date, syncing, paused, a problem); the menu opens
+a folder, syncs now, pauses syncing (files still open; changes wait), opens the log and the
+**Settings** window: add, edit and remove buckets (with a connection test), and "Start
+Bucketfold when I sign in to Windows". Starting it again while it runs opens its settings.
+
+In Explorer, right-click a file or folder:
+- **Always keep on this device** downloads it now and keeps it local (a folder: everything in it,
+  including subfolders never opened, and files added later).
+- **Free up space** removes the local copy; it stays in the bucket and downloads again on open.
+  A file with changes not yet uploaded is freed after the upload.
+
+## Setting up from the command line
+
+The tray's Settings window does the same as these commands.
 
 Each bucket is a **profile**: one folder in Explorer (`%USERPROFILE%\Bucketfold - <name>`, also
 in the navigation pane).
@@ -39,8 +55,9 @@ Options: `--region` (default `us-east-1`; Cloudflare R2: `auto`), `--path-style 
 `bucketfold run` keeps all profiles available until you press Ctrl+C. Profiles are independent:
 one with wrong keys or an unreachable server does not affect the others.
 
-Files: settings in `%APPDATA%\Bucketfold\config.json`; logs and sync state (per profile) in
-`%LOCALAPPDATA%\Bucketfold\`.
+Files: settings in `%APPDATA%\Bucketfold\config.json` (or the file named by `BF_CONFIG`); logs and
+sync state (per profile) in `%LOCALAPPDATA%\Bucketfold\`. Run either the tray app or
+`bucketfold run`, not both: a folder can be served by one process at a time.
 
 ## How sync works
 
@@ -127,7 +144,8 @@ With a single profile `--profile` can be left out.
 
 | Path                | Purpose                                                        |
 |---------------------|----------------------------------------------------------------|
-| `Bucketfold/`       | The executable project (entry point)                           |
+| `Bucketfold/`       | `bucketfold.exe`, the command-line tool                        |
+| `Tray/`             | `BucketfoldTray.exe`, the background app (tray icon, settings) |
 | `Tests/`            | Unit tests (GoogleTest)                                        |
 | `src/`              | `BucketfoldCore` static library: all logic, grouped by module  |
 | `src/common/`       | Result/Error, UTF-8 strings, date/time                         |
@@ -136,7 +154,7 @@ With a single profile `--profile` can be left out.
 | `src/sync/`         | State DB + operation queue (SQLite), retries, conflict rules, folder move/delete, trash |
 | `src/config/`       | Profiles (JSON config) and access keys (Windows Credential Manager) |
 | `src/core/`         | `MountManager`: one sync root per profile                       |
-| `tools/`            | Helper scripts (icon generator)                                |
+| `tools/`            | Helper scripts (generates the app and tray icons)              |
 | `props/Common.props`| C++ settings shared by all projects (C++20, warnings, defines)  |
 | `Directory.Build.*` | Output folders and vcpkg integration                           |
 | `vcpkg.json`        | Dependency manifest                                            |

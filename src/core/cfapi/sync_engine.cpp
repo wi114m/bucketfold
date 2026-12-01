@@ -50,17 +50,6 @@ std::wstring FileName(const std::wstring& path) {
     return path.substr(path.find_last_of(L'\\') + 1);
 }
 
-std::optional<PlaceholderIdentity> ReadIdentity(HANDLE h) {
-    std::vector<BYTE> buffer(sizeof(CF_PLACEHOLDER_BASIC_INFO) + kMaxIdentitySize);
-    DWORD returned = 0;
-    if (FAILED(CfGetPlaceholderInfo(h, CF_PLACEHOLDER_INFO_BASIC, buffer.data(), static_cast<DWORD>(buffer.size()),
-                                    &returned))) {
-        return std::nullopt;
-    }
-    const auto* info = reinterpret_cast<const CF_PLACEHOLDER_BASIC_INFO*>(buffer.data());
-    return DecodeIdentity(info->FileIdentity, info->FileIdentityLength);
-}
-
 CF_FS_METADATA MetadataOf(const storage::ObjectInfo& o) {
     CF_FS_METADATA m{};
     const LARGE_INTEGER t = ToFileTime(o.lastModified);
@@ -250,6 +239,13 @@ Status SyncEngine::Upload(const std::string& key) {
                     sync::ItemStatus::InSync}), "sync state");
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
     LogInfo("uploaded " + key + " (" + std::to_string(size.QuadPart) + " bytes, " + std::to_string(ms.count()) + " ms)");
+
+    // "Free up space" was chosen while the file still had changes to upload: do it now.
+    h.reset();
+    if (const auto now = GetPathState(path); now && IsUnpinned(now->attributes) && now->IsInSync()) {
+        const HRESULT dh = DehydrateAndUnpin(path);
+        LogInfo("free up space: " + key + (FAILED(dh) ? " failed " + Hex(dh) : std::string{}));
+    }
     return {};
 }
 

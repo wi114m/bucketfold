@@ -5,11 +5,13 @@
 #include <chrono>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
 #include "common/log.h"
 #include "common/strings.h"
+#include "common/thread_pool.h"
 #include "core/cfapi/cf_util.h"
 #include "core/cfapi/names.h"
 
@@ -47,6 +49,7 @@ bool IsTrashPath(const std::wstring& relative) {
 struct LocalChangeTracker::Impl {
     std::wstring root;
     std::function<void(const sync::Op&)> enqueue;
+    std::function<Status(const std::wstring&)> populate;
 
     std::thread watcher;
     std::thread scanner;
@@ -55,8 +58,33 @@ struct LocalChangeTracker::Impl {
     std::mutex mutex;
     std::map<std::wstring, Clock::time_point> due;  // relative path -> when to look at it
 
-    Impl(std::wstring r, std::function<void(const sync::Op&)> e) : root(std::move(r)), enqueue(std::move(e)) {}
-    ~Impl() { CloseHandle(stopEvent); }
+    // Pin/unpin work (local only: download or free a file). Own threads, because hydrating
+    // blocks until our FETCH_DATA callback has delivered the data.
+    ThreadPool pinPool{2};
+    std::set<std::wstring> pinInFlight;
+
+    Impl(std::wstring r, std::function<void(const sync::Op&)> e, std::function<Status(const std::wstring&)> p)
+        : root(std::move(r)), enqueue(std::move(e)), populate(std::move(p)) {}
+    ~Impl() {
+        pinPool.Shutdown();
+        CloseHandle(stopEvent);
+    }
+
+    // Runs `work` for `relative` on the pin pool unless it is already running for that path
+    // (our own hydration changes attributes, which produces more events for the same file).
+    void PostPinWork(const std::wstring& relative, std::function<void()> work) {
+        {
+            std::lock_guard lock(mutex);
+            if (!pinInFlight.insert(relative).second) return;
+        }
+        pinPool.Post([this, relative, work = std::move(work)] {
+            work();
+            std::lock_guard lock(mutex);
+            pinInFlight.erase(relative);
+        });
+    }
+    void PinDirectory(const std::wstring& relativeDir);
+    bool HandlePinState(const std::wstring& relative, const PathState& st);
 
     std::wstring Full(const std::wstring& relative) const { return relative.empty() ? root : root + L"\\" + relative; }
 
@@ -85,8 +113,9 @@ void LocalChangeTracker::Impl::WatchLoop() {
         OVERLAPPED ov{};
         ov.hEvent = ioEvent.get();
         ResetEvent(ioEvent.get());
+        // ATTRIBUTES: pinning / "Free up space" in Explorer only change attributes.
         const DWORD filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE |
-                             FILE_NOTIFY_CHANGE_LAST_WRITE;
+                             FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_ATTRIBUTES;
         if (!ReadDirectoryChangesW(dir.get(), buffer.data(), static_cast<DWORD>(buffer.size() * sizeof(DWORD)), TRUE,
                                    filter, nullptr, &ov, nullptr)) {
             LogError("ReadDirectoryChangesW failed: " + Win32Message(GetLastError()));
@@ -161,6 +190,9 @@ void LocalChangeTracker::Impl::ScanDirectory(const std::wstring& relativeDir) {
         if (name == L"." || name == L"..") continue;
         const std::wstring relative = relativeDir.empty() ? std::wstring(name) : relativeDir + L"\\" + std::wstring(name);
         const PathState st{fd.dwFileAttributes, CfGetPlaceholderStateFromFindData(&fd)};
+        if (st.IsPlaceholder() && (IsPinned(st.attributes) || IsUnpinned(st.attributes))) {
+            Schedule(relative, 0s);  // pin requests made while we were not running
+        }
         if (st.IsDirectory()) {
             if (!st.IsPlaceholder()) Schedule(relative, 0s);                // a new local folder
             if (!st.IsPlaceholder() || !st.IsPartial()) subdirs.push_back(relative);  // has local content
@@ -172,11 +204,90 @@ void LocalChangeTracker::Impl::ScanDirectory(const std::wstring& relativeDir) {
     for (const auto& d : subdirs) ScanDirectory(d);
 }
 
+void LocalChangeTracker::Impl::PinDirectory(const std::wstring& relativeDir) {
+    // Everything under a pinned folder should be on disk, including what was never listed:
+    // enumerating a folder makes the platform populate it (FETCH_PLACEHOLDERS) first.
+    std::vector<std::wstring> stack{relativeDir};
+    size_t hydrated = 0;
+    while (!stack.empty()) {
+        const std::wstring dir = std::move(stack.back());
+        stack.pop_back();
+        if (const auto ds = GetPathState(Full(dir)); ds && ds->IsPlaceholder() && ds->IsPartial() && populate) {
+            if (auto st = populate(dir); !st) {
+                LogWarn("keep on device: cannot list " + WideToUtf8(dir) + ": " + st.error().ToString());
+                continue;
+            }
+        }
+        WIN32_FIND_DATAW fd;
+        HANDLE find = FindFirstFileExW((Full(dir) + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch,
+                                       nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (find == INVALID_HANDLE_VALUE) continue;
+        do {
+            const std::wstring_view name = fd.cFileName;
+            if (name == L"." || name == L"..") continue;
+            const std::wstring child = dir + L"\\" + std::wstring(name);
+            const PathState st{fd.dwFileAttributes, CfGetPlaceholderStateFromFindData(&fd)};
+            if (st.IsDirectory()) {
+                stack.push_back(child);
+            } else if (st.IsPlaceholder() && st.IsPartial()) {
+                if (const HRESULT hr = HydrateFile(Full(child)); FAILED(hr)) {
+                    LogWarn("keep on device: download of " + WideToUtf8(child) + " failed " + Hex(hr));
+                } else {
+                    ++hydrated;
+                }
+            }
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
+    LogInfo("keep on device: " + WideToUtf8(relativeDir) + " (" + std::to_string(hydrated) + " file(s) downloaded)");
+}
+
+// Returns true if the pin state asked for local work (which is then queued).
+bool LocalChangeTracker::Impl::HandlePinState(const std::wstring& relative, const PathState& st) {
+    if (!st.IsPlaceholder()) return false;
+    if (IsPinned(st.attributes)) {
+        if (st.IsDirectory()) {
+            PostPinWork(relative, [this, relative] { PinDirectory(relative); });
+            return true;
+        }
+        if (st.IsPartial()) {
+            PostPinWork(relative, [this, relative] {
+                const HRESULT hr = HydrateFile(Full(relative));
+                if (FAILED(hr)) {
+                    LogWarn("keep on device: download of " + WideToUtf8(relative) + " failed " + Hex(hr));
+                } else {
+                    LogInfo("keep on device: downloaded " + WideToUtf8(relative));
+                }
+            });
+            return true;
+        }
+        return false;
+    }
+    if (IsUnpinned(st.attributes) && !st.IsDirectory() && st.HasLocalData()) {
+        // Only in-sync files can drop their data: an edited file is uploaded first, and
+        // SyncEngine frees it afterwards.
+        if (!st.IsInSync()) return false;
+        PostPinWork(relative, [this, relative] {
+            const HRESULT hr = DehydrateAndUnpin(Full(relative));
+            if (hr == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)) {
+                Schedule(relative, 5s);  // open in an app; try again later
+            } else if (FAILED(hr)) {
+                LogWarn("free up space: " + WideToUtf8(relative) + " failed " + Hex(hr));
+            } else {
+                LogInfo("free up space: " + WideToUtf8(relative));
+            }
+        });
+        return true;
+    }
+    return false;
+}
+
 void LocalChangeTracker::Impl::Examine(const std::wstring& relative) {
     if (IsTrashPath(relative)) return;
     const auto st = GetPathState(Full(relative));
     if (!st) return;  // gone (deleted, or a temporary name that was renamed again)
     if (IsIgnoredName(FileName(relative)) || (st->attributes & FILE_ATTRIBUTE_TEMPORARY)) return;
+    HandlePinState(relative, *st);
     if (st->IsPlaceholder() && st->IsInSync()) return;
 
     const std::string key = RelativePathToKey(relative);
@@ -187,8 +298,9 @@ void LocalChangeTracker::Impl::Examine(const std::wstring& relative) {
     }
 }
 
-LocalChangeTracker::LocalChangeTracker(std::wstring syncRoot, std::function<void(const sync::Op&)> enqueue)
-    : impl_(std::make_unique<Impl>(std::move(syncRoot), std::move(enqueue))) {}
+LocalChangeTracker::LocalChangeTracker(std::wstring syncRoot, std::function<void(const sync::Op&)> enqueue,
+                                       std::function<Status(const std::wstring& relativeDir)> populate)
+    : impl_(std::make_unique<Impl>(std::move(syncRoot), std::move(enqueue), std::move(populate))) {}
 
 LocalChangeTracker::~LocalChangeTracker() {
     Stop();

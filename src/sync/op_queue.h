@@ -40,6 +40,13 @@ public:
     void Wake();                 // e.g. network changed: retry immediately
     bool IsIdle();
 
+    // Paused: operations keep being queued (and persisted) but none is sent.
+    void SetPaused(bool paused);
+    bool IsPaused();
+    // True while the operation at the head keeps failing with a network error.
+    bool IsOffline();
+    std::string LastError();
+
 private:
     void Run();
 
@@ -52,6 +59,9 @@ private:
     bool stop_ = false;
     bool woken_ = false;
     bool busy_ = false;
+    bool paused_ = false;
+    bool offline_ = false;
+    std::string lastError_;
 };
 
 }  // namespace bf::sync

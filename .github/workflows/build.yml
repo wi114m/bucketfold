@@ -39,4 +39,6 @@ jobs:
           path: |
             build/x64/Release/bucketfold.exe
             build/x64/Release/bucketfold.pdb
+            build/x64/Release/BucketfoldTray.exe
+            build/x64/Release/BucketfoldTray.pdb
           if-no-files-found: error

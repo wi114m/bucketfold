@@ -41,6 +41,10 @@ const Profile* AppConfig::Find(std::string_view idOrName) const {
 }
 
 std::wstring DefaultConfigPath() {
+    // BF_CONFIG points at another file (tests, portable setups).
+    wchar_t custom[MAX_PATH];
+    const DWORD n = GetEnvironmentVariableW(L"BF_CONFIG", custom, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) return std::wstring(custom, n);
     PWSTR path = nullptr;
     std::wstring appData;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &path))) appData = path;
