@@ -1,0 +1,453 @@
+// ntstatus.h and windows.h both define the STATUS_* codes; WIN32_NO_STATUS lets them coexist.
+#define WIN32_NO_STATUS
+#include <windows.h>
+#undef WIN32_NO_STATUS
+#include <ntstatus.h>
+#include <winternl.h>  // NTSTATUS: cfapi.h uses it but does not include it
+
+#include <cfapi.h>
+
+#include "core/cfapi/cloud_provider.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <map>
+#include <mutex>
+#include <set>
+
+#include "common/log.h"
+#include "common/strings.h"
+#include "common/thread_pool.h"
+#include "core/cfapi/names.h"
+#include "core/cfapi/placeholder_identity.h"
+
+#pragma comment(lib, "cldapi.lib")
+
+namespace bf::cfapi {
+namespace {
+
+using storage::IStorageProvider;
+
+// CF_OPERATION_PARAMETERS::ParamSize must cover the header plus the union member in use. The SDK
+// does not provide a macro for this (Microsoft's CloudMirror sample defines one like this).
+#define BF_CF_SIZE_OF_OP_PARAM(field) \
+    (FIELD_OFFSET(CF_OPERATION_PARAMETERS, field) + RTL_FIELD_SIZE(CF_OPERATION_PARAMETERS, field))
+
+// TRANSFER_DATA offsets and lengths must be multiples of 4 KiB, except a final chunk that ends
+// exactly at end of file. Violations fail with ERROR_CLOUD_FILE_INVALID_REQUEST.
+constexpr int64_t kAlign = 4096;
+constexpr size_t kTransferChunk = 1 << 20;  // 1 MiB: a multiple of kAlign
+
+int64_t AlignDown(int64_t v) { return v / kAlign * kAlign; }
+int64_t AlignUp(int64_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
+
+std::string Hex(HRESULT hr) {
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "0x%08lX", static_cast<unsigned long>(hr));
+    return buf;
+}
+
+LARGE_INTEGER ToFileTime(TimePoint tp) {
+    // FILETIME: 100 ns ticks since 1601-01-01. system_clock: since 1970-01-01.
+    if (tp == TimePoint{}) tp = std::chrono::system_clock::now();
+    using Ticks = std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>;
+    LARGE_INTEGER li;
+    li.QuadPart = std::chrono::duration_cast<Ticks>(tp.time_since_epoch()).count() + 116'444'736'000'000'000LL;
+    return li;
+}
+
+LARGE_INTEGER Li(int64_t v) {
+    LARGE_INTEGER li;
+    li.QuadPart = v;
+    return li;
+}
+
+// How a storage error is reported to the application that opened the file.
+NTSTATUS ToNtStatus(const Error& e) {
+    switch (e.kind) {
+        case ErrorKind::Network: return STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE;
+        case ErrorKind::Auth: return STATUS_CLOUD_FILE_AUTHENTICATION_FAILED;
+        case ErrorKind::PreconditionFailed: return STATUS_CLOUD_FILE_NOT_IN_SYNC;
+        case ErrorKind::Cancelled: return STATUS_CLOUD_FILE_REQUEST_CANCELED;
+        default: return STATUS_CLOUD_FILE_UNSUCCESSFUL;
+    }
+}
+
+// Everything a worker needs, copied out of the callback: CF_CALLBACK_INFO is only valid during
+// the callback.
+struct Request {
+    CF_CONNECTION_KEY connectionKey{};
+    CF_TRANSFER_KEY transferKey{};
+    CF_REQUEST_KEY requestKey{};
+    std::vector<uint8_t> identity;
+    std::wstring path;  // for logs
+    int64_t fileSize = 0;
+    std::string process;
+    std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
+};
+
+Request CopyRequest(const CF_CALLBACK_INFO* info) {
+    Request r;
+    r.connectionKey = info->ConnectionKey;
+    r.transferKey = info->TransferKey;
+    r.requestKey = info->RequestKey;
+    if (info->FileIdentity && info->FileIdentityLength) {
+        const auto* p = static_cast<const uint8_t*>(info->FileIdentity);
+        r.identity.assign(p, p + info->FileIdentityLength);
+    }
+    if (info->VolumeDosName) r.path = info->VolumeDosName;
+    if (info->NormalizedPath) r.path += info->NormalizedPath;
+    r.fileSize = info->FileSize.QuadPart;
+    if (info->ProcessInfo && info->ProcessInfo->ImagePath) {
+        std::wstring_view image = info->ProcessInfo->ImagePath;
+        if (const size_t slash = image.find_last_of(L'\\'); slash != std::wstring_view::npos) {
+            image.remove_prefix(slash + 1);
+        }
+        r.process = WideToUtf8(image) + " (pid " + std::to_string(info->ProcessInfo->ProcessId) + ")";
+    }
+    return r;
+}
+
+HRESULT TransferData(const Request& r, const void* data, int64_t offset, int64_t length, NTSTATUS status) {
+    CF_OPERATION_INFO op{};
+    op.StructSize = sizeof op;
+    op.Type = CF_OPERATION_TYPE_TRANSFER_DATA;
+    op.ConnectionKey = r.connectionKey;
+    op.TransferKey = r.transferKey;
+    op.RequestKey = r.requestKey;
+    CF_OPERATION_PARAMETERS p{};
+    p.ParamSize = BF_CF_SIZE_OF_OP_PARAM(TransferData);
+    p.TransferData.Flags = CF_OPERATION_TRANSFER_DATA_FLAG_NONE;
+    p.TransferData.CompletionStatus = status;
+    p.TransferData.Buffer = data;
+    p.TransferData.Offset = Li(offset);
+    p.TransferData.Length = Li(length);
+    return CfExecute(&op, &p);
+}
+
+HRESULT TransferPlaceholders(const Request& r, CF_PLACEHOLDER_CREATE_INFO* entries, DWORD count, NTSTATUS status) {
+    CF_OPERATION_INFO op{};
+    op.StructSize = sizeof op;
+    op.Type = CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS;
+    op.ConnectionKey = r.connectionKey;
+    op.TransferKey = r.transferKey;
+    op.RequestKey = r.requestKey;
+    CF_OPERATION_PARAMETERS p{};
+    p.ParamSize = BF_CF_SIZE_OF_OP_PARAM(TransferPlaceholders);
+    // DISABLE_ON_DEMAND_POPULATION: this directory is now complete; later enumerations are
+    // served from disk without calling us. Only set on success, so a failed listing (offline)
+    // is retried the next time the folder is opened.
+    p.TransferPlaceholders.Flags = status == STATUS_SUCCESS
+                                       ? CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION
+                                       : CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE;
+    p.TransferPlaceholders.CompletionStatus = status;
+    p.TransferPlaceholders.PlaceholderTotalCount = Li(count);
+    p.TransferPlaceholders.PlaceholderArray = count ? entries : nullptr;
+    p.TransferPlaceholders.PlaceholderCount = count;
+    return CfExecute(&op, &p);
+}
+
+}  // namespace
+
+struct CloudProvider::Impl {
+    std::wstring root;
+    std::shared_ptr<IStorageProvider> storage;
+    ThreadPool pool;
+    CF_CONNECTION_KEY connectionKey{};
+    bool connected = false;
+
+    std::mutex activeMutex;
+    std::map<LONGLONG, std::shared_ptr<std::atomic<bool>>> active;  // TransferKey -> cancel flag
+
+    Impl(std::wstring r, std::shared_ptr<IStorageProvider> s, size_t threads)
+        : root(std::move(r)), storage(std::move(s)), pool(threads) {}
+
+    void Track(const Request& r) {
+        std::lock_guard lock(activeMutex);
+        active[r.transferKey.QuadPart] = r.cancelled;
+    }
+    void Untrack(const Request& r) {
+        std::lock_guard lock(activeMutex);
+        active.erase(r.transferKey.QuadPart);
+    }
+    void Cancel(const CF_CALLBACK_INFO* info) {
+        std::lock_guard lock(activeMutex);
+        if (auto it = active.find(info->TransferKey.QuadPart); it != active.end()) it->second->store(true);
+    }
+
+    void FetchData(const Request& r, int64_t offset, int64_t length);
+    void FetchPlaceholders(const Request& r);
+
+    // --- static callbacks (platform threads) ---
+
+    static void CALLBACK OnFetchData(const CF_CALLBACK_INFO* info, const CF_CALLBACK_PARAMETERS* params) {
+        auto* self = static_cast<Impl*>(info->CallbackContext);
+        Request r = CopyRequest(info);
+        const int64_t offset = params->FetchData.RequiredFileOffset.QuadPart;
+        const int64_t length = params->FetchData.RequiredLength.QuadPart;
+        self->Track(r);
+        if (!self->pool.Post([self, r, offset, length] {
+                self->FetchData(r, offset, length);
+                self->Untrack(r);
+            })) {
+            TransferData(r, nullptr, offset, length, STATUS_CLOUD_FILE_PROVIDER_TERMINATED);
+            self->Untrack(r);
+        }
+    }
+
+    static void CALLBACK OnCancelFetchData(const CF_CALLBACK_INFO* info, const CF_CALLBACK_PARAMETERS*) {
+        static_cast<Impl*>(info->CallbackContext)->Cancel(info);
+    }
+
+    static void CALLBACK OnFetchPlaceholders(const CF_CALLBACK_INFO* info, const CF_CALLBACK_PARAMETERS*) {
+        auto* self = static_cast<Impl*>(info->CallbackContext);
+        Request r = CopyRequest(info);
+        self->Track(r);
+        if (!self->pool.Post([self, r] {
+                self->FetchPlaceholders(r);
+                self->Untrack(r);
+            })) {
+            TransferPlaceholders(r, nullptr, 0, STATUS_CLOUD_FILE_PROVIDER_TERMINATED);
+            self->Untrack(r);
+        }
+    }
+
+    static void CALLBACK OnCancelFetchPlaceholders(const CF_CALLBACK_INFO* info, const CF_CALLBACK_PARAMETERS*) {
+        static_cast<Impl*>(info->CallbackContext)->Cancel(info);
+    }
+};
+
+void CloudProvider::Impl::FetchData(const Request& r, int64_t requiredOffset, int64_t requiredLength) {
+    const auto id = DecodeIdentity(r.identity.data(), r.identity.size());
+    if (!id || id->isDirectory) {
+        LogError("hydration: placeholder has no valid identity: " + WideToUtf8(r.path));
+        TransferData(r, nullptr, requiredOffset, requiredLength, STATUS_CLOUD_FILE_METADATA_CORRUPT);
+        return;
+    }
+
+    // Download the required range, widened to 4 KiB boundaries (clamped to the file size).
+    const int64_t start = AlignDown(requiredOffset);
+    const int64_t end = std::min(r.fileSize, AlignUp(requiredOffset + requiredLength));
+    LogInfo("hydrate " + id->key + " [" + std::to_string(start) + ", " + std::to_string(end) + ") for " +
+            (r.process.empty() ? "unknown process" : r.process));
+
+    std::string buffer;
+    buffer.reserve(kTransferChunk + 256 * 1024);
+    int64_t next = start;  // next offset to hand to the platform
+    HRESULT transferError = S_OK;
+
+    auto flush = [&](bool final) {
+        // Until the end, only whole 4 KiB blocks may be transferred; the tail waits in the buffer.
+        const size_t n = final ? buffer.size() : buffer.size() / kAlign * kAlign;
+        if (n == 0) return true;
+        const HRESULT hr = TransferData(r, buffer.data(), next, static_cast<int64_t>(n), STATUS_SUCCESS);
+        if (FAILED(hr)) {
+            transferError = hr;
+            return false;
+        }
+        next += static_cast<int64_t>(n);
+        buffer.erase(0, n);
+        CfReportProviderProgress(r.connectionKey, r.transferKey, Li(end - start), Li(next - start));
+        return true;
+    };
+
+    storage::RangeRequest request{id->key, static_cast<uint64_t>(start), static_cast<uint64_t>(end - start), id->etag};
+    auto result = storage->GetRange(request, [&](std::string_view chunk) {
+        if (r.cancelled->load()) return false;
+        buffer.append(chunk);
+        return buffer.size() < kTransferChunk || flush(false);
+    });
+
+    if (result && flush(true) && next == end) {
+        LogInfo("hydrated " + id->key + " (" + std::to_string(end - start) + " bytes)");
+        return;
+    }
+    if (r.cancelled->load()) {
+        LogInfo("hydration cancelled: " + id->key);  // the platform already gave up on this request
+        return;
+    }
+    if (FAILED(transferError)) {
+        // Typically the app closed the file or the request timed out; nothing left to answer.
+        LogWarn("hydration of " + id->key + ": CfExecute(TRANSFER_DATA) failed " + Hex(transferError));
+        return;
+    }
+
+    NTSTATUS status = STATUS_CLOUD_FILE_UNSUCCESSFUL;
+    if (!result) {
+        status = ToNtStatus(result.error());
+        if (result.error().kind == ErrorKind::PreconditionFailed) {
+            LogWarn("hydration of " + id->key + ": object changed on the server since the placeholder was created");
+        } else {
+            LogError("hydration of " + id->key + " failed: " + result.error().ToString());
+        }
+    } else {
+        LogError("hydration of " + id->key + ": incomplete transfer");
+    }
+    // Fail what is still outstanding of the required range.
+    const int64_t failFrom = std::max(next, start);
+    TransferData(r, nullptr, failFrom, std::max<int64_t>(end - failFrom, 1), status);
+}
+
+void CloudProvider::Impl::FetchPlaceholders(const Request& r) {
+    // Directories we created carry their prefix in the identity; the sync root itself has none.
+    std::string prefix;
+    if (!r.identity.empty()) {
+        const auto id = DecodeIdentity(r.identity.data(), r.identity.size());
+        if (!id || !id->isDirectory) {
+            LogError("populate: directory has no valid identity: " + WideToUtf8(r.path));
+            TransferPlaceholders(r, nullptr, 0, STATUS_CLOUD_FILE_METADATA_CORRUPT);
+            return;
+        }
+        prefix = id->key;
+    }
+
+    std::vector<storage::ObjectInfo> files;
+    std::vector<std::string> dirs;
+    storage::ListRequest list{prefix, "/", {}, 1000};
+    do {
+        if (r.cancelled->load()) return;
+        auto page = storage->List(list);
+        if (!page) {
+            LogError("listing '" + prefix + "' failed: " + page.error().ToString());
+            TransferPlaceholders(r, nullptr, 0, ToNtStatus(page.error()));
+            return;
+        }
+        files.insert(files.end(), page->objects.begin(), page->objects.end());
+        dirs.insert(dirs.end(), page->commonPrefixes.begin(), page->commonPrefixes.end());
+        list.continuationToken = page->isTruncated ? page->nextContinuationToken : std::string{};
+    } while (!list.continuationToken.empty());
+
+    // Build all entries first: CF_PLACEHOLDER_CREATE_INFO points into names/identities, so those
+    // must not move until CfExecute returns.
+    struct Entry {
+        std::wstring name;
+        std::vector<uint8_t> identity;
+        bool isDirectory;
+        int64_t size;
+        LARGE_INTEGER time;
+    };
+    std::vector<Entry> entries;
+    entries.reserve(dirs.size() + files.size());
+    std::set<std::wstring> seen;  // NTFS names are case-insensitive: "A.txt" and "a.txt" collide
+    size_t skipped = 0;
+
+    auto add = [&](std::string_view segment, std::string key, std::string etag, bool isDir, int64_t size,
+                   TimePoint modified) {
+        auto name = KeySegmentToFileName(segment);
+        if (!name) {
+            LogWarn("skipping '" + key + "': not a valid Windows file name");
+            ++skipped;
+            return;
+        }
+        std::wstring upper = *name;
+        CharUpperBuffW(upper.data(), static_cast<DWORD>(upper.size()));
+        if (!seen.insert(upper).second) {
+            LogWarn("skipping '" + key + "': differs from another entry only by letter case");
+            ++skipped;
+            return;
+        }
+        auto identity = EncodeIdentity({isDir, key, std::move(etag)});
+        if (identity.empty()) {
+            LogWarn("skipping '" + key + "': key too long for a placeholder identity");
+            ++skipped;
+            return;
+        }
+        entries.push_back({std::move(*name), std::move(identity), isDir, size, ToFileTime(modified)});
+    };
+
+    for (const auto& d : dirs) {  // "photos/2024/" -> "2024"
+        std::string_view segment = std::string_view(d).substr(prefix.size());
+        if (!segment.empty() && segment.back() == '/') segment.remove_suffix(1);
+        add(segment, d, {}, true, 0, {});
+    }
+    for (const auto& f : files) {
+        if (f.key.size() <= prefix.size() || f.key.back() == '/') continue;  // "folder/" marker objects
+        add(std::string_view(f.key).substr(prefix.size()), f.key, f.etag, false, static_cast<int64_t>(f.size),
+            f.lastModified);
+    }
+
+    std::vector<CF_PLACEHOLDER_CREATE_INFO> infos(entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const Entry& e = entries[i];
+        CF_PLACEHOLDER_CREATE_INFO& c = infos[i];
+        c.RelativeFileName = e.name.c_str();
+        c.FsMetadata.BasicInfo.CreationTime = e.time;
+        c.FsMetadata.BasicInfo.LastWriteTime = e.time;
+        c.FsMetadata.BasicInfo.LastAccessTime = e.time;
+        c.FsMetadata.BasicInfo.ChangeTime = e.time;
+        c.FsMetadata.BasicInfo.FileAttributes = e.isDirectory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+        c.FsMetadata.FileSize = Li(e.size);
+        c.FileIdentity = e.identity.data();
+        c.FileIdentityLength = static_cast<DWORD>(e.identity.size());
+        // MARK_IN_SYNC: the placeholder matches the server. Directories are created WITHOUT
+        // DISABLE_ON_DEMAND_POPULATION, so opening one triggers FETCH_PLACEHOLDERS for it.
+        c.Flags = CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC;
+    }
+
+    if (r.cancelled->load()) return;
+    const HRESULT hr = TransferPlaceholders(r, infos.data(), static_cast<DWORD>(infos.size()), STATUS_SUCCESS);
+    if (FAILED(hr)) {
+        LogError("populate '" + prefix + "': CfExecute(TRANSFER_PLACEHOLDERS) failed " + Hex(hr));
+        return;
+    }
+    size_t failed = 0, createdDirs = 0;
+    for (size_t i = 0; i < infos.size(); ++i) {
+        if (entries[i].isDirectory) ++createdDirs;
+        if (FAILED(infos[i].Result) && infos[i].Result != HRESULT_FROM_WIN32(ERROR_FILE_EXISTS) &&
+            infos[i].Result != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
+            LogWarn("placeholder '" + WideToUtf8(entries[i].name) + "' failed: " + Hex(infos[i].Result));
+            ++failed;
+        }
+    }
+    LogInfo("populated '" + (prefix.empty() ? std::string("/") : prefix) + "': " + std::to_string(createdDirs) +
+            " folder(s), " + std::to_string(entries.size() - createdDirs) + " file(s)" +
+            (skipped ? ", " + std::to_string(skipped) + " skipped" : "") +
+            (failed ? ", " + std::to_string(failed) + " failed" : ""));
+}
+
+CloudProvider::CloudProvider(std::wstring syncRootPath, std::shared_ptr<storage::IStorageProvider> storage,
+                             size_t workerThreads)
+    : impl_(std::make_unique<Impl>(std::move(syncRootPath), std::move(storage), workerThreads)) {}
+
+CloudProvider::~CloudProvider() {
+    Disconnect();
+}
+
+Status CloudProvider::Connect() {
+    if (impl_->connected) return {};
+    static const CF_CALLBACK_REGISTRATION kCallbacks[] = {
+        {CF_CALLBACK_TYPE_FETCH_DATA, Impl::OnFetchData},
+        {CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, Impl::OnCancelFetchData},
+        {CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS, Impl::OnFetchPlaceholders},
+        {CF_CALLBACK_TYPE_CANCEL_FETCH_PLACEHOLDERS, Impl::OnCancelFetchPlaceholders},
+        CF_CALLBACK_REGISTRATION_END,
+    };
+    const HRESULT hr = CfConnectSyncRoot(impl_->root.c_str(), kCallbacks, impl_.get(),
+                                         CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO | CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
+                                         &impl_->connectionKey);
+    if (FAILED(hr)) {
+        Error e{ErrorKind::Internal, "CfConnectSyncRoot failed: " + Win32Message(static_cast<uint32_t>(hr)) + " " + Hex(hr)};
+        if (hr == HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)) {
+            e.message += " (the folder is not a registered sync root)";
+        }
+        return e;
+    }
+    impl_->connected = true;
+    return {};
+}
+
+void CloudProvider::Disconnect() {
+    if (!impl_->connected) return;
+    // After this returns no new callbacks arrive; outstanding requests are failed by the
+    // platform, so our workers' late CfExecute calls just return an error.
+    CfDisconnectSyncRoot(impl_->connectionKey);
+    impl_->connected = false;
+    {
+        std::lock_guard lock(impl_->activeMutex);
+        for (auto& [key, flag] : impl_->active) flag->store(true);
+    }
+    impl_->pool.Shutdown();
+}
+
+}  // namespace bf::cfapi

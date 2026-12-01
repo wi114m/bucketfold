@@ -65,6 +65,10 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="bucketfold.manifest" />
+    <Image Include="bucketfold.ico" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="Bucketfold.rc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

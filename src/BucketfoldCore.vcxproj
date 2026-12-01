@@ -42,6 +42,12 @@
   <PropertyGroup Label="UserMacros" />
   <ItemGroup>
     <ClCompile Include="common\datetime.cpp" />
+    <ClCompile Include="common\log.cpp" />
+    <ClCompile Include="core\cfapi\cloud_provider.cpp" />
+    <ClCompile Include="core\cfapi\names.cpp" />
+    <ClCompile Include="core\cfapi\placeholder_identity.cpp" />
+    <ClCompile Include="core\cfapi\sync_root.cpp" />
+    <ClCompile Include="storage\memory_provider.cpp" />
     <ClCompile Include="common\result.cpp" />
     <ClCompile Include="common\strings.cpp" />
     <ClCompile Include="storage\crypto.cpp" />
@@ -53,6 +59,13 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="common\datetime.h" />
+    <ClInclude Include="common\log.h" />
+    <ClInclude Include="common\thread_pool.h" />
+    <ClInclude Include="core\cfapi\cloud_provider.h" />
+    <ClInclude Include="core\cfapi\names.h" />
+    <ClInclude Include="core\cfapi\placeholder_identity.h" />
+    <ClInclude Include="core\cfapi\sync_root.h" />
+    <ClInclude Include="storage\memory_provider.h" />
     <ClInclude Include="common\result.h" />
     <ClInclude Include="common\strings.h" />
     <ClInclude Include="common\version.h" />

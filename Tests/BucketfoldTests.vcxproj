@@ -50,7 +50,9 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="cfapi_names_test.cpp" />
     <ClCompile Include="crypto_test.cpp" />
+    <ClCompile Include="memory_provider_test.cpp" />
     <ClCompile Include="datetime_test.cpp" />
     <ClCompile Include="s3_provider_test.cpp" />
     <ClCompile Include="s3_xml_test.cpp" />
