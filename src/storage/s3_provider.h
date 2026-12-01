@@ -34,8 +34,8 @@ public:
     Result<ObjectInfo> Head(std::string_view key) override;
     Result<RangeResult> GetRange(const RangeRequest& request, const DataSink& sink) override;
 
-    // Stage 3 / 4.
     Result<PutResult> Put(std::string_view key, IUploadSource& source) override;
+    // Stage 4.
     Result<PutResult> MultipartUpload(std::string_view key, IUploadSource& source, uint64_t partSize,
                                       const ProgressCallback& progress) override;
     Status Delete(std::string_view key) override;

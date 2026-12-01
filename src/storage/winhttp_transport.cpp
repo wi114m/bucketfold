@@ -4,6 +4,7 @@
 
 #include "storage/winhttp_transport.h"
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -91,11 +92,35 @@ Result<HttpResponse> WinHttpTransport::Send(const HttpRequest& request, BodyStre
         headerBlock += L"\r\n";
     }
 
-    const DWORD bodySize = static_cast<DWORD>(request.body.size());
-    void* body = bodySize ? const_cast<char*>(request.body.data()) : WINHTTP_NO_REQUEST_DATA;
-    if (!WinHttpSendRequest(req.get(), headerBlock.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headerBlock.c_str(),
-                            headerBlock.empty() ? 0 : static_cast<DWORD>(-1L), body, bodySize, bodySize, 0)) {
-        return NetworkError("WinHttpSendRequest");
+    const wchar_t* extraHeaders = headerBlock.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headerBlock.c_str();
+    const DWORD extraHeadersLength = headerBlock.empty() ? 0 : static_cast<DWORD>(-1L);
+    if (request.bodySource) {
+        // Streaming upload: announce the total length, then push the data with WinHttpWriteData.
+        if (request.bodySize > MAXDWORD) {
+            return Error{ErrorKind::InvalidArgument, "request body over 4 GB; use a multipart upload"};
+        }
+        const DWORD total = static_cast<DWORD>(request.bodySize);
+        if (!WinHttpSendRequest(req.get(), extraHeaders, extraHeadersLength, WINHTTP_NO_REQUEST_DATA, 0, total, 0)) {
+            return NetworkError("WinHttpSendRequest");
+        }
+        std::vector<char> chunk(256 * 1024);
+        for (uint64_t sent = 0; sent < request.bodySize;) {
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(chunk.size(), request.bodySize - sent));
+            auto got = request.bodySource(sent, std::span(chunk.data(), want));
+            if (!got) return std::move(got).error();
+            if (*got == 0) return Error{ErrorKind::Internal, "upload source ended before the announced size"};
+            DWORD written = 0;
+            if (!WinHttpWriteData(req.get(), chunk.data(), static_cast<DWORD>(*got), &written)) {
+                return NetworkError("WinHttpWriteData");
+            }
+            sent += *got;
+        }
+    } else {
+        const DWORD bodySize = static_cast<DWORD>(request.body.size());
+        void* body = bodySize ? const_cast<char*>(request.body.data()) : WINHTTP_NO_REQUEST_DATA;
+        if (!WinHttpSendRequest(req.get(), extraHeaders, extraHeadersLength, body, bodySize, bodySize, 0)) {
+            return NetworkError("WinHttpSendRequest");
+        }
     }
     if (!WinHttpReceiveResponse(req.get(), nullptr)) return NetworkError("WinHttpReceiveResponse");
 

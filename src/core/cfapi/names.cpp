@@ -53,4 +53,22 @@ std::string ChildKey(std::string_view prefix, std::wstring_view name) {
     return std::string(prefix) + WideToUtf8(name);
 }
 
+std::string RelativePathToKey(std::wstring_view relativePath) {
+    std::string key = WideToUtf8(relativePath);
+    for (char& c : key) {
+        if (c == '\\') c = '/';
+    }
+    return key;
+}
+
+bool IsIgnoredName(std::wstring_view name) {
+    std::wstring lower(name);
+    for (auto& c : lower) c = static_cast<wchar_t>(std::towlower(c));
+    if (lower.starts_with(L"~$") || lower.starts_with(L".~lock.")) return true;
+    for (std::wstring_view suffix : {L".tmp", L".crdownload", L".partial", L".download"}) {
+        if (lower.ends_with(suffix)) return true;
+    }
+    return lower == L"desktop.ini" || lower == L"thumbs.db";
+}
+
 }  // namespace bf::cfapi

@@ -19,6 +19,9 @@ public:
     // Simulates a slow link for GetRange (0 = unlimited).
     void SetBytesPerSecond(uint64_t bytesPerSecond) { bytesPerSecond_ = bytesPerSecond; }
     size_t ObjectCount() const;
+    std::vector<ObjectInfo> Snapshot() const;
+    // Called (outside the lock) after every Put/Delete/Copy. The demo uses it to show the "bucket".
+    void SetOnChange(std::function<void()> onChange) { onChange_ = std::move(onChange); }
 
     Result<ListPage> List(const ListRequest& request) override;
     Result<ObjectInfo> Head(std::string_view key) override;
@@ -41,6 +44,11 @@ private:
     mutable std::mutex mutex_;
     std::map<std::string, Object> objects_;
     std::atomic<uint64_t> bytesPerSecond_{0};
+    std::function<void()> onChange_;
+
+    void Changed() const {
+        if (onChange_) onChange_();
+    }
 };
 
 }  // namespace bf::storage

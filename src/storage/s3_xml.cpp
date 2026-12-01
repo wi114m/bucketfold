@@ -154,6 +154,26 @@ Result<ListPage> ParseListObjectsV2(std::string_view xml) {
     return page;
 }
 
+Result<std::string> ParseCopyObjectResult(std::string_view xml) {
+    if (auto error = ParseS3Error(xml)) {
+        Error e{ErrorKind::Http, "CopyObject failed: " + error->code + ": " + error->message};
+        e.httpStatus = 200;
+        e.s3Code = error->code;
+        return e;
+    }
+    std::wstring root;
+    std::string etag;
+    auto status = WalkXml(xml, [&](const Path& path, const std::wstring& text) {
+        if (root.empty()) root = path.front();
+        if (Is(path, {L"CopyObjectResult", L"ETag"})) etag = StripQuotes(WideToUtf8(text));
+    });
+    if (!status) return std::move(status).error();
+    if (root != L"CopyObjectResult") {
+        return Error{ErrorKind::Parse, "expected <CopyObjectResult>, got <" + WideToUtf8(root) + ">"};
+    }
+    return etag;
+}
+
 std::optional<S3ErrorInfo> ParseS3Error(std::string_view xml) {
     if (xml.empty()) return std::nullopt;
     S3ErrorInfo info;

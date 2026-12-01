@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -26,6 +27,11 @@ struct HttpRequest {
     std::string target;  // already-encoded path + optional "?query"
     std::vector<HttpHeader> headers;  // Host is added by the transport from host:port
     std::string body;
+
+    // Streaming body instead of `body`: called with increasing offsets until bodySize bytes
+    // were produced. Content-Length is set from bodySize.
+    std::function<Result<size_t>(uint64_t offset, std::span<char> buffer)> bodySource;
+    uint64_t bodySize = 0;
 };
 
 struct HttpResponse {

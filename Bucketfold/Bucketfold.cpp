@@ -117,6 +117,25 @@ std::shared_ptr<MemoryStorageProvider> MakeDemoStorage() {
     big.resize(32u << 20);
     s->Add("Big/sample-32MB.txt", std::move(big));
     s->SetBytesPerSecond(8u << 20);  // 8 MB/s, so the progress bar is visible
+
+    // The demo "bucket" lives in memory; after each change write its contents to a text file so
+    // uploads, deletes and renames can be checked from outside.
+    wchar_t temp[MAX_PATH];
+    const std::wstring dumpPath = std::wstring(temp, GetTempPathW(MAX_PATH, temp)) + L"bucketfold-demo-store.txt";
+    auto* raw = s.get();  // the store owns the callback; a shared_ptr here would be a cycle
+    s->SetOnChange([raw, dumpPath] {
+        std::ofstream out(dumpPath, std::ios::trunc);
+        size_t many = 0;
+        for (const auto& o : raw->Snapshot()) {
+            if (o.key.starts_with("Many/")) {
+                ++many;
+                continue;
+            }
+            out << o.size << "\t" << o.etag.substr(0, 8) << "\t" << o.key << "\n";
+        }
+        out << "(+ " << many << " objects under Many/)\n";
+    });
+    std::printf("Demo store contents are written to %s after each change.\n", WideToUtf8(dumpPath).c_str());
     return s;
 }
 

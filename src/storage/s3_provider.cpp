@@ -260,20 +260,64 @@ Result<RangeResult> S3Provider::GetRange(const RangeRequest& request, const Data
     return result;
 }
 
-Result<PutResult> S3Provider::Put(std::string_view, IUploadSource&) {
-    return NotYet("PutObject", 3);
+Result<PutResult> S3Provider::Put(std::string_view key, IUploadSource& source) {
+    if (key.empty()) return Error{ErrorKind::InvalidArgument, "PUT needs an object key"};
+    const uint64_t size = source.Size();
+    constexpr uint64_t kMaxSinglePut = 5ull << 30;  // S3 limit for one PutObject
+    if (size > kMaxSinglePut) return Error{ErrorKind::InvalidArgument, "object over 5 GiB needs a multipart upload"};
+
+    // SigV4 signs the payload hash, which must be known before the first byte is sent, so the
+    // data is read twice: once to hash it, once to send it. The caller keeps it from changing
+    // in between (the uploader holds the file open with write sharing denied).
+    crypto::Sha256 hash;
+    std::vector<char> buffer(1 << 20);
+    for (uint64_t offset = 0; offset < size;) {
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(buffer.size(), size - offset));
+        auto n = source.ReadAt(offset, std::span(buffer.data(), want));
+        if (!n) return std::move(n).error();
+        if (*n == 0) return Error{ErrorKind::Internal, "file shrank while uploading"};
+        hash.Update(buffer.data(), *n);
+        offset += *n;
+    }
+
+    auto request = BuildRequest("PUT", key, {}, {{"content-type", "application/octet-stream"}},
+                                crypto::ToHex(hash.Finish()));
+    request.bodySize = size;
+    request.bodySource = [&source](uint64_t offset, std::span<char> out) { return source.ReadAt(offset, out); };
+
+    auto response = transport_->Send(request, nullptr);
+    if (!response) return std::move(response).error();
+    if (response->status != 200) return MapError(*response, key);
+    PutResult result;
+    if (auto* v = response->FindHeader("etag")) result.etag = StripQuotes(*v);
+    return result;
 }
 
 Result<PutResult> S3Provider::MultipartUpload(std::string_view, IUploadSource&, uint64_t, const ProgressCallback&) {
     return NotYet("Multipart upload", 4);
 }
 
-Status S3Provider::Delete(std::string_view) {
-    return NotYet("DeleteObject", 3);
+Status S3Provider::Delete(std::string_view key) {
+    if (key.empty()) return Error{ErrorKind::InvalidArgument, "DELETE needs an object key"};
+    auto response = transport_->Send(BuildRequest("DELETE", key, {}, {}, kEmptyPayloadHash), nullptr);
+    if (!response) return std::move(response).error();
+    // S3 answers 204 whether or not the key existed; some compatible servers answer 404.
+    if (response->status == 204 || response->status == 200 || response->status == 404) return {};
+    return MapError(*response, key);
 }
 
-Result<PutResult> S3Provider::Copy(std::string_view, std::string_view) {
-    return NotYet("CopyObject", 3);
+Result<PutResult> S3Provider::Copy(std::string_view sourceKey, std::string_view destinationKey) {
+    if (sourceKey.empty() || destinationKey.empty()) return Error{ErrorKind::InvalidArgument, "COPY needs both keys"};
+    // Server-side copy, no data passes through us. Limited to 5 GiB per request by S3.
+    std::vector<HttpHeader> headers{
+        {"x-amz-copy-source", "/" + UriEncode(config_.bucket, true) + "/" + UriEncode(sourceKey, false)}};
+    auto response =
+        transport_->Send(BuildRequest("PUT", destinationKey, {}, std::move(headers), kEmptyPayloadHash), nullptr);
+    if (!response) return std::move(response).error();
+    if (response->status != 200) return MapError(*response, sourceKey);
+    auto etag = ParseCopyObjectResult(response->body);
+    if (!etag) return std::move(etag).error();
+    return PutResult{std::move(*etag)};
 }
 
 }  // namespace bf::storage

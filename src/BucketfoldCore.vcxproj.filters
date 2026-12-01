@@ -7,6 +7,9 @@
     <Filter Include="core\cfapi">
       <UniqueIdentifier>{5A0C3F1E-7B2D-4C8A-9E61-2F4D8B7C1A03}</UniqueIdentifier>
     </Filter>
+    <Filter Include="sync">
+      <UniqueIdentifier>{5A0C3F1E-7B2D-4C8A-9E61-2F4D8B7C1A04}</UniqueIdentifier>
+    </Filter>
     <Filter Include="storage">
       <UniqueIdentifier>{5A0C3F1E-7B2D-4C8A-9E61-2F4D8B7C1A02}</UniqueIdentifier>
     </Filter>
@@ -14,11 +17,14 @@
   <ItemGroup>
     <ClCompile Include="common\datetime.cpp"><Filter>common</Filter></ClCompile>
     <ClCompile Include="common\log.cpp"><Filter>common</Filter></ClCompile>
+    <ClCompile Include="core\cfapi\change_tracker.cpp"><Filter>core\cfapi</Filter></ClCompile>
     <ClCompile Include="core\cfapi\cloud_provider.cpp"><Filter>core\cfapi</Filter></ClCompile>
     <ClCompile Include="core\cfapi\names.cpp"><Filter>core\cfapi</Filter></ClCompile>
     <ClCompile Include="core\cfapi\placeholder_identity.cpp"><Filter>core\cfapi</Filter></ClCompile>
     <ClCompile Include="core\cfapi\sync_root.cpp"><Filter>core\cfapi</Filter></ClCompile>
     <ClCompile Include="storage\memory_provider.cpp"><Filter>storage</Filter></ClCompile>
+    <ClCompile Include="storage\upload_source.cpp"><Filter>storage</Filter></ClCompile>
+    <ClCompile Include="sync\remote_ops.cpp"><Filter>sync</Filter></ClCompile>
     <ClCompile Include="common\result.cpp"><Filter>common</Filter></ClCompile>
     <ClCompile Include="common\strings.cpp"><Filter>common</Filter></ClCompile>
     <ClCompile Include="storage\crypto.cpp"><Filter>storage</Filter></ClCompile>
@@ -32,11 +38,16 @@
     <ClInclude Include="common\datetime.h"><Filter>common</Filter></ClInclude>
     <ClInclude Include="common\log.h"><Filter>common</Filter></ClInclude>
     <ClInclude Include="common\thread_pool.h"><Filter>common</Filter></ClInclude>
+    <ClInclude Include="core\cfapi\cfapi_include.h"><Filter>core\cfapi</Filter></ClInclude>
+    <ClInclude Include="core\cfapi\cf_util.h"><Filter>core\cfapi</Filter></ClInclude>
+    <ClInclude Include="core\cfapi\change_tracker.h"><Filter>core\cfapi</Filter></ClInclude>
     <ClInclude Include="core\cfapi\cloud_provider.h"><Filter>core\cfapi</Filter></ClInclude>
     <ClInclude Include="core\cfapi\names.h"><Filter>core\cfapi</Filter></ClInclude>
     <ClInclude Include="core\cfapi\placeholder_identity.h"><Filter>core\cfapi</Filter></ClInclude>
     <ClInclude Include="core\cfapi\sync_root.h"><Filter>core\cfapi</Filter></ClInclude>
     <ClInclude Include="storage\memory_provider.h"><Filter>storage</Filter></ClInclude>
+    <ClInclude Include="storage\upload_source.h"><Filter>storage</Filter></ClInclude>
+    <ClInclude Include="sync\remote_ops.h"><Filter>sync</Filter></ClInclude>
     <ClInclude Include="common\result.h"><Filter>common</Filter></ClInclude>
     <ClInclude Include="common\strings.h"><Filter>common</Filter></ClInclude>
     <ClInclude Include="common\version.h"><Filter>common</Filter></ClInclude>

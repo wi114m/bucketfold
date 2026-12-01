@@ -7,8 +7,13 @@ icons and an entry in the navigation pane.
 Built directly on the Windows **Cloud Files API** (`cfapi`) and **WinHTTP**, with no kernel driver,
 no WinFsp and no AWS SDK.
 
-> **Status:** early development (stage 2: read-only Explorer folder with files on demand).
-> Local changes are not uploaded yet.
+> **Status:** early development (stage 3: two-way basics). New and edited files are uploaded,
+> deletes and renames are mirrored to the bucket. Not yet: conflict handling, offline queue,
+> multipart uploads (files are sent with a single PUT), picking up changes made on the server.
+>
+> **Deleting is permanent.** A file deleted in the folder is deleted in the bucket. Files that were
+> never downloaded cannot go to the Windows Recycle Bin. Enable versioning on the bucket if you
+> want to be able to restore them.
 
 ## Try it without a bucket
 
@@ -20,6 +25,8 @@ This registers `%USERPROFILE%\Bucketfold - Demo` (also shown in Explorer's navig
 sample files held in memory: nested folders, 1,500 files in one folder, Unicode names, and a
 32 MB file served at 8 MB/s so you can watch the download progress. Keep the window open while
 using the folder; press Ctrl+C to stop. `bucketfold unmount --demo` removes the registration.
+The demo "bucket" contents are written to `%TEMP%\bucketfold-demo-store.txt` after every change,
+so you can see what your edits, renames and deletes did on the "server".
 
 ## Building
 
@@ -71,7 +78,8 @@ bucketfold get photos/a.jpg a.jpg 0 1024
 | `src/`              | `BucketfoldCore` static library: all logic, grouped by module  |
 | `src/common/`       | Result/Error, UTF-8 strings, date/time                         |
 | `src/storage/`      | `IStorageProvider`, S3 client (WinHTTP, SigV4 via BCrypt, XmlLite), in-memory provider |
-| `src/core/cfapi/`   | Sync root registration, placeholders, hydration (Cloud Files API) |
+| `src/core/cfapi/`   | Sync root registration, placeholders, hydration, change tracking (Cloud Files API) |
+| `src/sync/`         | Multi-request operations (folder move/delete)                  |
 | `tools/`            | Helper scripts (icon generator)                                |
 | `props/Common.props`| C++ settings shared by all projects (C++20, warnings, defines)  |
 | `Directory.Build.*` | Output folders and vcpkg integration                           |

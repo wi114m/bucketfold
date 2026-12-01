@@ -25,6 +25,14 @@ size_t MemoryStorageProvider::ObjectCount() const {
     return objects_.size();
 }
 
+std::vector<ObjectInfo> MemoryStorageProvider::Snapshot() const {
+    std::lock_guard lock(mutex_);
+    std::vector<ObjectInfo> out;
+    out.reserve(objects_.size());
+    for (const auto& [key, o] : objects_) out.push_back(Info(key, o));
+    return out;
+}
+
 ObjectInfo MemoryStorageProvider::Info(const std::string& key, const Object& o) {
     return ObjectInfo{key, o.data->size(), o.etag, o.lastModified, "STANDARD"};
 }
@@ -129,7 +137,9 @@ Result<PutResult> MemoryStorageProvider::Put(std::string_view key, IUploadSource
         done += *n;
     }
     Store(std::string(key), std::move(data), std::chrono::system_clock::now());
-    return PutResult{Head(key)->etag};
+    PutResult result{Head(key)->etag};
+    Changed();
+    return result;
 }
 
 Result<PutResult> MemoryStorageProvider::MultipartUpload(std::string_view key, IUploadSource& source, uint64_t,
@@ -140,19 +150,27 @@ Result<PutResult> MemoryStorageProvider::MultipartUpload(std::string_view key, I
 }
 
 Status MemoryStorageProvider::Delete(std::string_view key) {
-    std::lock_guard lock(mutex_);
-    objects_.erase(std::string(key));  // S3 DeleteObject succeeds for missing keys too
+    {
+        std::lock_guard lock(mutex_);
+        objects_.erase(std::string(key));  // S3 DeleteObject succeeds for missing keys too
+    }
+    Changed();
     return {};
 }
 
 Result<PutResult> MemoryStorageProvider::Copy(std::string_view sourceKey, std::string_view destinationKey) {
-    std::lock_guard lock(mutex_);
-    const auto it = objects_.find(std::string(sourceKey));
-    if (it == objects_.end()) return Error{ErrorKind::NotFound, "no such key: " + std::string(sourceKey), 404};
-    Object copy = it->second;
-    copy.lastModified = std::chrono::system_clock::now();
-    objects_[std::string(destinationKey)] = copy;
-    return PutResult{copy.etag};
+    PutResult result;
+    {
+        std::lock_guard lock(mutex_);
+        const auto it = objects_.find(std::string(sourceKey));
+        if (it == objects_.end()) return Error{ErrorKind::NotFound, "no such key: " + std::string(sourceKey), 404};
+        Object copy = it->second;
+        copy.lastModified = std::chrono::system_clock::now();
+        result.etag = copy.etag;
+        objects_[std::string(destinationKey)] = std::move(copy);
+    }
+    Changed();
+    return result;
 }
 
 }  // namespace bf::storage

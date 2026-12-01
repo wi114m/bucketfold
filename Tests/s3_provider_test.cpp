@@ -6,6 +6,7 @@
 #include <deque>
 
 #include "storage/s3_provider.h"
+#include "storage/upload_source.h"
 
 using namespace bf;
 using namespace bf::storage;
@@ -20,6 +21,16 @@ public:
 
     Result<HttpResponse> Send(const HttpRequest& request, BodyStream* stream) override {
         requests.push_back(request);
+        if (request.bodySource) {  // drain a streaming body like the real transport does
+            std::string& body = requests.back().body;
+            std::vector<char> chunk(7);
+            while (body.size() < request.bodySize) {
+                auto n = request.bodySource(body.size(), std::span(chunk.data(), chunk.size()));
+                if (!n) return std::move(n).error();
+                if (*n == 0) break;
+                body.append(chunk.data(), *n);
+            }
+        }
         if (responses.empty()) return Error{ErrorKind::Network, "no scripted response"};
         HttpResponse response = std::move(responses.front());
         responses.pop_front();
@@ -278,6 +289,70 @@ TEST(S3Provider, SessionTokenIsSentAndSigned) {
     ASSERT_TRUE(f.s3->List({}));
     EXPECT_EQ(*f.transport->RequestHeader("x-amz-security-token"), "TOKEN");
     EXPECT_NE(f.transport->RequestHeader("Authorization")->find("x-amz-security-token"), std::string::npos);
+}
+
+TEST(S3Provider, PutStreamsBodyAndSignsItsHash) {
+    Fixture f(MinioConfig());
+    f.transport->responses.push_back(Response(200, {{"ETag", "\"new-etag\""}}));
+    StringUploadSource source("Welcome to Amazon S3.");
+    auto r = f.s3->Put("docs/a b.txt", source);
+    ASSERT_TRUE(r) << r.error().ToString();
+    EXPECT_EQ(r->etag, "new-etag");
+    const auto& req = f.transport->requests.back();
+    EXPECT_EQ(req.method, "PUT");
+    EXPECT_EQ(req.target, "/my-bucket/docs/a%20b.txt");
+    EXPECT_EQ(req.body, "Welcome to Amazon S3.");
+    EXPECT_EQ(req.bodySize, 21u);
+    // Same payload as AWS's documented PUT example, so the same hash.
+    EXPECT_EQ(*f.transport->RequestHeader("x-amz-content-sha256"),
+              "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072");
+    EXPECT_NE(f.transport->RequestHeader("Authorization")->find("content-type;host;x-amz-content-sha256;x-amz-date"),
+              std::string::npos);
+}
+
+TEST(S3Provider, PutEmptyObject) {
+    Fixture f(MinioConfig());
+    f.transport->responses.push_back(Response(200, {{"ETag", "\"d41d8cd98f00b204e9800998ecf8427e\""}}));
+    StringUploadSource empty("");
+    ASSERT_TRUE(f.s3->Put("folder/", empty));
+    EXPECT_EQ(*f.transport->RequestHeader("x-amz-content-sha256"),
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+}
+
+TEST(S3Provider, DeleteAcceptsMissingKeys) {
+    Fixture f(MinioConfig());
+    f.transport->responses.push_back(Response(204));
+    f.transport->responses.push_back(Response(404));
+    f.transport->responses.push_back(Response(403, {}, "<Error><Code>AccessDenied</Code></Error>"));
+    EXPECT_TRUE(f.s3->Delete("a.txt"));
+    EXPECT_EQ(f.transport->requests.back().method, "DELETE");
+    EXPECT_TRUE(f.s3->Delete("already-gone.txt"));
+    auto denied = f.s3->Delete("protected.txt");
+    ASSERT_FALSE(denied);
+    EXPECT_EQ(denied.error().kind, ErrorKind::Auth);
+}
+
+TEST(S3Provider, CopySendsEncodedSourceAndParsesResult) {
+    Fixture f(MinioConfig());
+    f.transport->responses.push_back(Response(200, {}, R"(<CopyObjectResult>
+        <LastModified>2024-01-02T03:04:05.000Z</LastModified><ETag>"copied-etag"</ETag></CopyObjectResult>)"));
+    auto r = f.s3->Copy("old dir/a+b.txt", "new/a+b.txt");
+    ASSERT_TRUE(r) << r.error().ToString();
+    EXPECT_EQ(r->etag, "copied-etag");
+    const auto& req = f.transport->requests.back();
+    EXPECT_EQ(req.method, "PUT");
+    EXPECT_EQ(req.target, "/my-bucket/new/a%2Bb.txt");
+    EXPECT_EQ(*f.transport->RequestHeader("x-amz-copy-source"), "/my-bucket/old%20dir/a%2Bb.txt");
+}
+
+TEST(S3Provider, CopyErrorInside200) {
+    Fixture f(MinioConfig());
+    f.transport->responses.push_back(
+        Response(200, {}, "<Error><Code>InternalError</Code><Message>We encountered an internal error.</Message></Error>"));
+    auto r = f.s3->Copy("a", "b");
+    ASSERT_FALSE(r);
+    EXPECT_EQ(r.error().s3Code, "InternalError");
+    EXPECT_TRUE(r.error().IsRetryable());
 }
 
 TEST(S3Provider, CreateValidatesConfig) {
