@@ -154,24 +154,55 @@ Result<ListPage> ParseListObjectsV2(std::string_view xml) {
     return page;
 }
 
-Result<std::string> ParseCopyObjectResult(std::string_view xml) {
+namespace {
+
+// Reads <Root><Field>..</Field></Root>; an <Error> body becomes an error (S3 sometimes sends it
+// with status 200 for long-running operations).
+Result<std::string> ParseSingleField(std::string_view xml, const wchar_t* rootName, const wchar_t* field,
+                                     const char* operation) {
     if (auto error = ParseS3Error(xml)) {
-        Error e{ErrorKind::Http, "CopyObject failed: " + error->code + ": " + error->message};
+        Error e{ErrorKind::Http, std::string(operation) + " failed: " + error->code + ": " + error->message};
         e.httpStatus = 200;
         e.s3Code = error->code;
         return e;
     }
     std::wstring root;
-    std::string etag;
+    std::string value;
     auto status = WalkXml(xml, [&](const Path& path, const std::wstring& text) {
         if (root.empty()) root = path.front();
-        if (Is(path, {L"CopyObjectResult", L"ETag"})) etag = StripQuotes(WideToUtf8(text));
+        if (path.size() == 2 && path[0] == rootName && path[1] == field) value = StripQuotes(WideToUtf8(text));
     });
     if (!status) return std::move(status).error();
-    if (root != L"CopyObjectResult") {
-        return Error{ErrorKind::Parse, "expected <CopyObjectResult>, got <" + WideToUtf8(root) + ">"};
+    if (root != rootName) {
+        return Error{ErrorKind::Parse, "expected <" + WideToUtf8(rootName) + ">, got <" + WideToUtf8(root) + ">"};
     }
-    return etag;
+    if (value.empty()) return Error{ErrorKind::Parse, "missing <" + WideToUtf8(field) + "> in " + operation + " response"};
+    return value;
+}
+
+}  // namespace
+
+Result<std::string> ParseCopyObjectResult(std::string_view xml) {
+    return ParseSingleField(xml, L"CopyObjectResult", L"ETag", "CopyObject");
+}
+
+Result<std::string> ParseInitiateMultipartUpload(std::string_view xml) {
+    return ParseSingleField(xml, L"InitiateMultipartUploadResult", L"UploadId", "CreateMultipartUpload");
+}
+
+Result<std::string> ParseCompleteMultipartUpload(std::string_view xml) {
+    return ParseSingleField(xml, L"CompleteMultipartUploadResult", L"ETag", "CompleteMultipartUpload");
+}
+
+std::string BuildCompleteMultipartUpload(const std::vector<std::string>& partEtags) {
+    std::string xml = "<CompleteMultipartUpload>";
+    for (size_t i = 0; i < partEtags.size(); ++i) {
+        // ETags are hex (+ "-N"), so no XML escaping is needed; quotes as S3 returned them.
+        xml += "<Part><PartNumber>" + std::to_string(i + 1) + "</PartNumber><ETag>\"" + partEtags[i] +
+               "\"</ETag></Part>";
+    }
+    xml += "</CompleteMultipartUpload>";
+    return xml;
 }
 
 std::optional<S3ErrorInfo> ParseS3Error(std::string_view xml) {

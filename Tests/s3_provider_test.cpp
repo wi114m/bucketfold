@@ -355,6 +355,51 @@ TEST(S3Provider, CopyErrorInside200) {
     EXPECT_TRUE(r.error().IsRetryable());
 }
 
+TEST(S3Provider, MultipartUploadCreateUploadPartsComplete) {
+    Fixture f(MinioConfig());
+    f.transport->responses.push_back(Response(200, {}, R"(<InitiateMultipartUploadResult>
+        <Bucket>my-bucket</Bucket><Key>big.bin</Key><UploadId>UP-123</UploadId></InitiateMultipartUploadResult>)"));
+    f.transport->responses.push_back(Response(200, {{"ETag", "\"p1\""}}));
+    f.transport->responses.push_back(Response(200, {{"ETag", "\"p2\""}}));
+    f.transport->responses.push_back(Response(200, {}, R"(<CompleteMultipartUploadResult>
+        <ETag>"final-2"</ETag></CompleteMultipartUploadResult>)"));
+
+    const std::string data((5u << 20) + 10, 'x');  // just over the 5 MiB minimum part: 2 parts
+    StringUploadSource source(data);
+    std::vector<uint64_t> progress;
+    auto r = f.s3->MultipartUpload("big.bin", source, 1, [&](uint64_t done, uint64_t) {
+        progress.push_back(done);
+        return true;
+    });
+    ASSERT_TRUE(r) << r.error().ToString();
+    EXPECT_EQ(r->etag, "final-2");
+    ASSERT_EQ(f.transport->requests.size(), 4u);
+    EXPECT_EQ(f.transport->requests[0].method, "POST");
+    EXPECT_EQ(f.transport->requests[0].target, "/my-bucket/big.bin?uploads=");
+    EXPECT_EQ(f.transport->requests[1].target, "/my-bucket/big.bin?partNumber=1&uploadId=UP-123");
+    EXPECT_EQ(f.transport->requests[1].body.size(), 5u << 20);  // part size raised to the S3 minimum
+    EXPECT_EQ(f.transport->requests[2].body.size(), 10u);
+    EXPECT_EQ(f.transport->requests[3].target, "/my-bucket/big.bin?uploadId=UP-123");
+    EXPECT_EQ(f.transport->requests[3].body,
+              "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"p1\"</ETag></Part>"
+              "<Part><PartNumber>2</PartNumber><ETag>\"p2\"</ETag></Part></CompleteMultipartUpload>");
+    EXPECT_EQ(progress, (std::vector<uint64_t>{5u << 20, (5u << 20) + 10}));
+}
+
+TEST(S3Provider, MultipartUploadAbortsOnPermanentFailure) {
+    Fixture f(MinioConfig());
+    f.transport->responses.push_back(
+        Response(200, {}, "<InitiateMultipartUploadResult><UploadId>UP-9</UploadId></InitiateMultipartUploadResult>"));
+    f.transport->responses.push_back(Response(403, {}, "<Error><Code>AccessDenied</Code></Error>"));
+    f.transport->responses.push_back(Response(204));  // AbortMultipartUpload
+    StringUploadSource source(std::string(100, 'x'));
+    auto r = f.s3->MultipartUpload("x.bin", source, 0, {});
+    ASSERT_FALSE(r);
+    EXPECT_EQ(r.error().kind, ErrorKind::Auth);
+    EXPECT_EQ(f.transport->requests.back().method, "DELETE");
+    EXPECT_EQ(f.transport->requests.back().target, "/my-bucket/x.bin?uploadId=UP-9");
+}
+
 TEST(S3Provider, CreateValidatesConfig) {
     auto t = std::make_shared<FakeTransport>();
     EXPECT_FALSE(S3Provider::Create({"http://localhost:9000", "us-east-1", "", true}, {"a", "b", {}}, t));

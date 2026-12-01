@@ -35,7 +35,8 @@ public:
     Result<RangeResult> GetRange(const RangeRequest& request, const DataSink& sink) override;
 
     Result<PutResult> Put(std::string_view key, IUploadSource& source) override;
-    // Stage 4.
+    // Create -> UploadPart (each part hashed and signed separately, retried up to 3 times) ->
+    // Complete. Any failure aborts the upload so no orphaned parts are left behind.
     Result<PutResult> MultipartUpload(std::string_view key, IUploadSource& source, uint64_t partSize,
                                       const ProgressCallback& progress) override;
     Status Delete(std::string_view key) override;
@@ -49,6 +50,7 @@ private:
     HttpRequest BuildRequest(std::string_view method, std::string_view key, std::vector<sigv4::QueryParam> query,
                              std::vector<HttpHeader> headers, std::string_view payloadHash) const;
     Error MapError(const HttpResponse& response, std::string_view key) const;
+    static Result<std::string> HashRange(IUploadSource& source, uint64_t offset, uint64_t length);
 
     S3Config config_;
     Endpoint endpoint_;

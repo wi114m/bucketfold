@@ -24,7 +24,12 @@
     <ClCompile Include="core\cfapi\sync_root.cpp"><Filter>core\cfapi</Filter></ClCompile>
     <ClCompile Include="storage\memory_provider.cpp"><Filter>storage</Filter></ClCompile>
     <ClCompile Include="storage\upload_source.cpp"><Filter>storage</Filter></ClCompile>
+    <ClCompile Include="core\cfapi\sync_engine.cpp"><Filter>core\cfapi</Filter></ClCompile>
+    <ClCompile Include="sync\conflict.cpp"><Filter>sync</Filter></ClCompile>
+    <ClCompile Include="sync\network_monitor.cpp"><Filter>sync</Filter></ClCompile>
+    <ClCompile Include="sync\op_queue.cpp"><Filter>sync</Filter></ClCompile>
     <ClCompile Include="sync\remote_ops.cpp"><Filter>sync</Filter></ClCompile>
+    <ClCompile Include="sync\state_db.cpp"><Filter>sync</Filter></ClCompile>
     <ClCompile Include="common\result.cpp"><Filter>common</Filter></ClCompile>
     <ClCompile Include="common\strings.cpp"><Filter>common</Filter></ClCompile>
     <ClCompile Include="storage\crypto.cpp"><Filter>storage</Filter></ClCompile>
@@ -47,7 +52,12 @@
     <ClInclude Include="core\cfapi\sync_root.h"><Filter>core\cfapi</Filter></ClInclude>
     <ClInclude Include="storage\memory_provider.h"><Filter>storage</Filter></ClInclude>
     <ClInclude Include="storage\upload_source.h"><Filter>storage</Filter></ClInclude>
+    <ClInclude Include="core\cfapi\sync_engine.h"><Filter>core\cfapi</Filter></ClInclude>
+    <ClInclude Include="sync\conflict.h"><Filter>sync</Filter></ClInclude>
+    <ClInclude Include="sync\network_monitor.h"><Filter>sync</Filter></ClInclude>
+    <ClInclude Include="sync\op_queue.h"><Filter>sync</Filter></ClInclude>
     <ClInclude Include="sync\remote_ops.h"><Filter>sync</Filter></ClInclude>
+    <ClInclude Include="sync\state_db.h"><Filter>sync</Filter></ClInclude>
     <ClInclude Include="common\result.h"><Filter>common</Filter></ClInclude>
     <ClInclude Include="common\strings.h"><Filter>common</Filter></ClInclude>
     <ClInclude Include="common\version.h"><Filter>common</Filter></ClInclude>

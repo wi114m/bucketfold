@@ -40,6 +40,8 @@ struct PathState {
     bool IsInSync() const { return state & CF_PLACEHOLDER_STATE_IN_SYNC; }
     // Directories: not yet populated. Files: not (fully) hydrated.
     bool IsPartial() const { return state & CF_PLACEHOLDER_STATE_PARTIAL; }
+    // Files: at least some data is on disk (fully or partly hydrated).
+    bool HasLocalData() const { return !IsPartial() || (state & CF_PLACEHOLDER_STATE_PARTIALLY_ON_DISK); }
 };
 
 inline std::optional<PathState> GetPathState(const std::wstring& path) {

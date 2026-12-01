@@ -38,6 +38,7 @@ ObjectInfo MemoryStorageProvider::Info(const std::string& key, const Object& o) 
 }
 
 Result<ListPage> MemoryStorageProvider::List(const ListRequest& request) {
+    if (auto e = Offline()) return *e;
     if (request.maxKeys <= 0) return Error{ErrorKind::InvalidArgument, "maxKeys must be positive"};
     std::lock_guard lock(mutex_);
 
@@ -84,6 +85,7 @@ Result<ListPage> MemoryStorageProvider::List(const ListRequest& request) {
 }
 
 Result<ObjectInfo> MemoryStorageProvider::Head(std::string_view key) {
+    if (auto e = Offline()) return *e;
     std::lock_guard lock(mutex_);
     const auto it = objects_.find(std::string(key));
     if (it == objects_.end()) return Error{ErrorKind::NotFound, "no such key: " + std::string(key), 404};
@@ -91,6 +93,7 @@ Result<ObjectInfo> MemoryStorageProvider::Head(std::string_view key) {
 }
 
 Result<RangeResult> MemoryStorageProvider::GetRange(const RangeRequest& request, const DataSink& sink) {
+    if (auto e = Offline()) return *e;
     std::shared_ptr<const std::string> data;
     RangeResult result;
     {
@@ -129,6 +132,7 @@ Result<RangeResult> MemoryStorageProvider::GetRange(const RangeRequest& request,
 }
 
 Result<PutResult> MemoryStorageProvider::Put(std::string_view key, IUploadSource& source) {
+    if (auto e = Offline()) return *e;
     std::string data(static_cast<size_t>(source.Size()), '\0');
     for (uint64_t done = 0; done < data.size();) {
         auto n = source.ReadAt(done, std::span(data.data() + done, data.size() - static_cast<size_t>(done)));
@@ -150,6 +154,7 @@ Result<PutResult> MemoryStorageProvider::MultipartUpload(std::string_view key, I
 }
 
 Status MemoryStorageProvider::Delete(std::string_view key) {
+    if (auto e = Offline()) return *e;
     {
         std::lock_guard lock(mutex_);
         objects_.erase(std::string(key));  // S3 DeleteObject succeeds for missing keys too
@@ -159,6 +164,7 @@ Status MemoryStorageProvider::Delete(std::string_view key) {
 }
 
 Result<PutResult> MemoryStorageProvider::Copy(std::string_view sourceKey, std::string_view destinationKey) {
+    if (auto e = Offline()) return *e;
     PutResult result;
     {
         std::lock_guard lock(mutex_);

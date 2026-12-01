@@ -23,6 +23,17 @@ TEST(Crypto, Sha256IncrementalMatchesOneShot) {
     EXPECT_EQ(ToHex(h.Finish()), Sha256Hex(data));
 }
 
+TEST(Crypto, Md5_Rfc1321) {
+    auto md5 = [](std::string_view s) {
+        Md5 h;
+        h.Update(s.data(), s.size());
+        return h.FinishHex();
+    };
+    EXPECT_EQ(md5(""), "d41d8cd98f00b204e9800998ecf8427e");
+    EXPECT_EQ(md5("abc"), "900150983cd24fb0d6963f7d28e17f72");
+    EXPECT_EQ(md5("message digest"), "f96b697d7cb7938d525a2f31aaf161d0");
+}
+
 TEST(Crypto, HmacSha256_Rfc4231) {
     const std::vector<uint8_t> key1(20, 0x0b);
     EXPECT_EQ(ToHex(HmacSha256(key1, "Hi There")),

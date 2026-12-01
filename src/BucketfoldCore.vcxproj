@@ -50,7 +50,12 @@
     <ClCompile Include="core\cfapi\sync_root.cpp" />
     <ClCompile Include="storage\memory_provider.cpp" />
     <ClCompile Include="storage\upload_source.cpp" />
+    <ClCompile Include="core\cfapi\sync_engine.cpp" />
+    <ClCompile Include="sync\conflict.cpp" />
+    <ClCompile Include="sync\network_monitor.cpp" />
+    <ClCompile Include="sync\op_queue.cpp" />
     <ClCompile Include="sync\remote_ops.cpp" />
+    <ClCompile Include="sync\state_db.cpp" />
     <ClCompile Include="common\result.cpp" />
     <ClCompile Include="common\strings.cpp" />
     <ClCompile Include="storage\crypto.cpp" />
@@ -73,7 +78,12 @@
     <ClInclude Include="core\cfapi\sync_root.h" />
     <ClInclude Include="storage\memory_provider.h" />
     <ClInclude Include="storage\upload_source.h" />
+    <ClInclude Include="core\cfapi\sync_engine.h" />
+    <ClInclude Include="sync\conflict.h" />
+    <ClInclude Include="sync\network_monitor.h" />
+    <ClInclude Include="sync\op_queue.h" />
     <ClInclude Include="sync\remote_ops.h" />
+    <ClInclude Include="sync\state_db.h" />
     <ClInclude Include="common\result.h" />
     <ClInclude Include="common\strings.h" />
     <ClInclude Include="common\version.h" />

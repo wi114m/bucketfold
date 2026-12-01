@@ -7,9 +7,26 @@ icons and an entry in the navigation pane.
 Built directly on the Windows **Cloud Files API** (`cfapi`) and **WinHTTP**, with no kernel driver,
 no WinFsp and no AWS SDK.
 
-> **Status:** early development (stage 3: two-way basics). New and edited files are uploaded,
-> deletes and renames are mirrored to the bucket. Not yet: conflict handling, offline queue,
-> multipart uploads (files are sent with a single PUT), picking up changes made on the server.
+> **Status:** early development (stage 4). Two-way sync through a persistent queue: works
+> offline and catches up when the network returns; conflicts never overwrite anything;
+> multipart uploads for files over 8 MB. Not yet: noticing changes made on the server to
+> folders that are already open (a changed file is refreshed when it is opened).
+
+## How sync works
+
+- Every remote action (upload, delete, rename, new folder) is written to a queue in
+  `%LOCALAPPDATA%\Bucketfold\state\<name>.db` and run in order. Local operations never wait for
+  the network: offline you can keep deleting, renaming and saving; changes are sent when the
+  connection returns (retries back off from 1 s to 5 min and restart at once on a network
+  change). The queue survives closing the app.
+- **Conflicts.** Before uploading an edited file Bucketfold checks whether the server copy
+  changed since the version you started from (ETag, or LastModified). If it did, the server copy
+  is not overwritten: your version is saved next to it as `name (conflict YYYY-MM-DD).ext` and
+  the original name shows the server version again. Identical content (same MD5) is not a conflict.
+- Files over 8 MB are uploaded in 8 MB parts; a failed upload is aborted so no orphaned parts
+  remain. (Add a lifecycle rule "abort incomplete multipart uploads" to the bucket anyway, in
+  case the app is killed mid-upload.)
+- Log: `%LOCALAPPDATA%\Bucketfold\logs\bucketfold.log` (rotated at 5 MB). `BF_LOG=debug` for detail.
 >
 ## Deleted files: the bucket trash
 
@@ -37,6 +54,11 @@ sample files held in memory: nested folders, 1,500 files in one folder, Unicode 
 using the folder; press Ctrl+C to stop. `bucketfold unmount --demo` removes the registration.
 The demo "bucket" contents are written to `%TEMP%\bucketfold-demo-store.txt` after every change,
 so you can see what your edits, renames and deletes did on the "server".
+
+Demo test controls in `%TEMP%\bucketfold-demo\`:
+- create a file named `offline` to cut the "network" (delete it to reconnect);
+- write an object key (e.g. `Documents/notes.md`) into `edit.txt` to change that file on the
+  "server", then edit it locally too to see a conflict.
 
 ## Building
 
@@ -89,7 +111,7 @@ bucketfold get photos/a.jpg a.jpg 0 1024
 | `src/common/`       | Result/Error, UTF-8 strings, date/time                         |
 | `src/storage/`      | `IStorageProvider`, S3 client (WinHTTP, SigV4 via BCrypt, XmlLite), in-memory provider |
 | `src/core/cfapi/`   | Sync root registration, placeholders, hydration, change tracking (Cloud Files API) |
-| `src/sync/`         | Multi-request operations (folder move/delete)                  |
+| `src/sync/`         | State DB + operation queue (SQLite), retries, conflict rules, folder move/delete, trash |
 | `tools/`            | Helper scripts (icon generator)                                |
 | `props/Common.props`| C++ settings shared by all projects (C++20, warnings, defines)  |
 | `Directory.Build.*` | Output folders and vcpkg integration                           |

@@ -20,6 +20,7 @@ enum class ErrorKind {
     Parse,               // Malformed server response.
     InvalidArgument,     // Bad configuration or caller input.
     Cancelled,           // Cancelled by the caller.
+    Busy,                // A local file is in use (being written by an app). Retry later.
     NotImplemented,
     Internal,
 };

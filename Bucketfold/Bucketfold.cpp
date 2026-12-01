@@ -9,8 +9,10 @@
 #include <objbase.h>
 #include <shlobj.h>
 
+#include <atomic>
 #include <cstdio>
 #include <fstream>
+#include <thread>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -56,7 +58,9 @@ void PrintUsage() {
         "  BF_SECRET_KEY   secret access key\n"
         "  BF_PATH_STYLE   1 = path-style (default), 0 = virtual-hosted\n"
         "  BF_TRASH_DAYS   days deleted files stay in the bucket's .bucketfold-trash/ (default 30, 0 = off)\n"
-        "  BF_LOG          debug | info (default) | warn | error");
+        "  BF_LOG          debug | info (default) | warn | error\n"
+        "\n"
+        "Log file and sync state: %LOCALAPPDATA%\\Bucketfold\\");
 }
 
 std::string Env(const wchar_t* name, std::string fallback = {}) {
@@ -144,13 +148,94 @@ std::shared_ptr<MemoryStorageProvider> MakeDemoStorage() {
     return s;
 }
 
-std::wstring ProfileDirectory() {
+std::wstring KnownFolder(REFKNOWNFOLDERID id) {
     PWSTR path = nullptr;
     std::wstring result;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Profile, 0, nullptr, &path))) result = path;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &path))) result = path;
     CoTaskMemFree(path);
     return result;
 }
+
+std::wstring ProfileDirectory() {
+    return KnownFolder(FOLDERID_Profile);
+}
+
+// %LOCALAPPDATA%\Bucketfold: logs and sync state (machine-local, not roamed).
+std::wstring DataDirectory() {
+    return KnownFolder(FOLDERID_LocalAppData) + L"\\Bucketfold";
+}
+
+std::wstring TempDirectory() {
+    wchar_t temp[MAX_PATH];
+    return std::wstring(temp, GetTempPathW(MAX_PATH, temp));
+}
+
+// Demo-only test controls, polled twice a second from %TEMP%\bucketfold-demo\:
+//   offline   if this file exists, the demo "server" is unreachable
+//   edit.txt  contains an object key: the "server" changes that object (as if edited elsewhere)
+class DemoControl {
+public:
+    explicit DemoControl(std::shared_ptr<MemoryStorageProvider> store) : store_(std::move(store)) {
+        dir_ = TempDirectory() + L"bucketfold-demo";
+        CreateDirectoryW(dir_.c_str(), nullptr);
+        DeleteFileW((dir_ + L"\\offline").c_str());
+        thread_ = std::thread([this] { Run(); });
+    }
+    ~DemoControl() {
+        stop_ = true;
+        thread_.join();
+    }
+    const std::wstring& Directory() const { return dir_; }
+    // A simulated outage ending is not a real network change, so nothing else would wake the queue.
+    void OnBackOnline(std::function<void()> f) {
+        std::lock_guard lock(mutex_);
+        onOnline_ = std::move(f);
+    }
+
+private:
+    void Run() {
+        bool wasOffline = false;
+        while (!stop_) {
+            const bool offline = GetFileAttributesW((dir_ + L"\\offline").c_str()) != INVALID_FILE_ATTRIBUTES;
+            if (offline != wasOffline) {
+                store_->SetOffline(offline);
+                LogWarn(offline ? "DEMO: server is now OFFLINE" : "DEMO: server is back ONLINE");
+                wasOffline = offline;
+                std::lock_guard lock(mutex_);
+                if (!offline && onOnline_) onOnline_();
+            }
+            const std::wstring edit = dir_ + L"\\edit.txt";
+            if (std::ifstream in(edit); in) {
+                std::string key;
+                std::getline(in, key);
+                in.close();
+                DeleteFileW(edit.c_str());
+                key = std::string(TrimAscii(key));
+                std::string content;
+                store_->SetOffline(false);
+                const bool found = store_->GetRange({key}, [&](std::string_view c) {
+                    content += c;
+                    return true;
+                }).ok();
+                store_->SetOffline(offline);
+                if (found) {
+                    store_->Add(key, content + "\r\n(changed on the server)\r\n");
+                    LogWarn("DEMO: changed '" + key + "' on the server");
+                } else {
+                    LogWarn("DEMO: no object '" + key + "' to change");
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+
+    std::shared_ptr<MemoryStorageProvider> store_;
+    std::wstring dir_;
+    std::thread thread_;
+    std::atomic<bool> stop_{false};
+    std::mutex mutex_;
+    std::function<void()> onOnline_;
+};
 
 std::wstring ExePath() {
     std::wstring path(MAX_PATH, L'\0');
@@ -189,8 +274,14 @@ BOOL WINAPI OnConsoleCtrl(DWORD) {
 
 int CmdMount(bool demo) {
     std::shared_ptr<IStorageProvider> storage;
+    std::unique_ptr<DemoControl> demoControl;
     if (demo) {
-        storage = MakeDemoStorage();
+        auto store = MakeDemoStorage();
+        demoControl = std::make_unique<DemoControl>(store);
+        std::printf("Demo controls: create %s\\offline to cut the network; write a key into edit.txt there to\n"
+                    "change that object on the \"server\".\n",
+                    WideToUtf8(demoControl->Directory()).c_str());
+        storage = std::move(store);
     } else {
         auto s3 = ConnectS3();
         if (!s3) return Fail(s3.error());
@@ -217,8 +308,14 @@ int CmdMount(bool demo) {
     } catch (const std::exception&) {
         return Fail(Error{ErrorKind::InvalidArgument, "BF_TRASH_DAYS must be a number of days (0 = no trash)"});
     }
+    options.stateDbPath = DataDirectory() + L"\\state\\" + t.account + L".db";
+    if (demo) {
+        // The demo bucket starts fresh every time, so its sync state must as well.
+        for (const wchar_t* suffix : {L"", L"-wal", L"-shm"}) DeleteFileW((options.stateDbPath + suffix).c_str());
+    }
     cfapi::CloudProvider provider(t.path, storage, options);
     if (auto st = provider.Connect(); !st) return Fail(st.error());
+    if (demoControl) demoControl->OnBackOnline([&provider] { provider.RetryNow(); });
 
     std::printf("\nMounted: %s\nOpen it in Explorer (it is also in the navigation pane). Press Ctrl+C to stop.\n\n",
                 WideToUtf8(t.path).c_str());
@@ -228,7 +325,12 @@ int CmdMount(bool demo) {
     WaitForSingleObject(g_stopEvent, INFINITE);
 
     std::puts("Stopping...");
+    if (demoControl) demoControl->OnBackOnline({});
+    const auto status = provider.GetStatus();
     provider.Disconnect();
+    if (status.pendingOperations) {
+        std::printf("%zu change(s) not yet synced; they will be sent the next time you mount.\n", status.pendingOperations);
+    }
     std::puts("Disconnected. Files that were downloaded stay available; the rest need bucketfold running.");
     return 0;
 }
@@ -319,11 +421,8 @@ int wmain(int argc, wchar_t** argv) {
     // WinRT (sync root registration) needs COM; MTA so blocking .get() calls are allowed.
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
-    const std::string level = Env(L"BF_LOG", "info");
-    SetLogLevel(level == "debug" ? LogLevel::Debug
-                : level == "warn" ? LogLevel::Warn
-                : level == "error" ? LogLevel::Error
-                                   : LogLevel::Info);
+    SetLogLevel(ParseLogLevel(Env(L"BF_LOG", "info")));
+    SetLogFile(DataDirectory() + L"\\logs\\bucketfold.log");
 
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) args.push_back(WideToUtf8(argv[i]));

@@ -12,6 +12,7 @@ const char* ToString(ErrorKind kind) {
         case ErrorKind::Parse: return "parse";
         case ErrorKind::InvalidArgument: return "invalid argument";
         case ErrorKind::Cancelled: return "cancelled";
+        case ErrorKind::Busy: return "busy";
         case ErrorKind::NotImplemented: return "not implemented";
         case ErrorKind::Internal: return "internal";
     }
@@ -31,6 +32,7 @@ std::string Error::ToString() const {
 bool Error::IsRetryable() const {
     switch (kind) {
         case ErrorKind::Network:
+        case ErrorKind::Busy:
             return true;
         case ErrorKind::Http:
             if (s3Code == "SlowDown" || s3Code == "RequestTimeout" || s3Code == "InternalError" ||

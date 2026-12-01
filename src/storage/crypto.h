@@ -29,6 +29,21 @@ private:
     void* handle_ = nullptr;  // BCRYPT_HASH_HANDLE
 };
 
+// Incremental MD5. Not for security: S3 reports the MD5 of a single-part object as its ETag,
+// which lets us tell "same content" from a real conflict.
+class Md5 {
+public:
+    Md5();
+    ~Md5();
+    Md5(const Md5&) = delete;
+    Md5& operator=(const Md5&) = delete;
+    void Update(const void* data, size_t size);
+    std::string FinishHex();
+
+private:
+    void* handle_ = nullptr;
+};
+
 Digest Sha256Of(std::string_view data);
 std::string Sha256Hex(std::string_view data);
 

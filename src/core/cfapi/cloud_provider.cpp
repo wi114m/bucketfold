@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstdio>
 #include <map>
 #include <mutex>
 #include <set>
@@ -16,7 +15,11 @@
 #include "core/cfapi/change_tracker.h"
 #include "core/cfapi/names.h"
 #include "core/cfapi/placeholder_identity.h"
+#include "core/cfapi/sync_engine.h"
+#include "sync/network_monitor.h"
+#include "sync/op_queue.h"
 #include "sync/remote_ops.h"
+#include "sync/state_db.h"
 
 namespace bf::cfapi {
 namespace {
@@ -54,7 +57,7 @@ struct Request {
     CF_TRANSFER_KEY transferKey{};
     CF_REQUEST_KEY requestKey{};
     std::vector<uint8_t> identity;
-    std::wstring path;  // for logs
+    std::wstring path;
     int64_t fileSize = 0;
     std::string process;
     std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
@@ -82,13 +85,18 @@ Request CopyRequest(const CF_CALLBACK_INFO* info) {
     return r;
 }
 
-HRESULT TransferData(const Request& r, const void* data, int64_t offset, int64_t length, NTSTATUS status) {
+CF_OPERATION_INFO OperationInfo(const Request& r, CF_OPERATION_TYPE type) {
     CF_OPERATION_INFO op{};
     op.StructSize = sizeof op;
-    op.Type = CF_OPERATION_TYPE_TRANSFER_DATA;
+    op.Type = type;
     op.ConnectionKey = r.connectionKey;
     op.TransferKey = r.transferKey;
     op.RequestKey = r.requestKey;
+    return op;
+}
+
+HRESULT TransferData(const Request& r, const void* data, int64_t offset, int64_t length, NTSTATUS status) {
+    const auto op = OperationInfo(r, CF_OPERATION_TYPE_TRANSFER_DATA);
     CF_OPERATION_PARAMETERS p{};
     p.ParamSize = BF_CF_SIZE_OF_OP_PARAM(TransferData);
     p.TransferData.Flags = CF_OPERATION_TRANSFER_DATA_FLAG_NONE;
@@ -100,12 +108,7 @@ HRESULT TransferData(const Request& r, const void* data, int64_t offset, int64_t
 }
 
 HRESULT TransferPlaceholders(const Request& r, CF_PLACEHOLDER_CREATE_INFO* entries, DWORD count, NTSTATUS status) {
-    CF_OPERATION_INFO op{};
-    op.StructSize = sizeof op;
-    op.Type = CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS;
-    op.ConnectionKey = r.connectionKey;
-    op.TransferKey = r.transferKey;
-    op.RequestKey = r.requestKey;
+    const auto op = OperationInfo(r, CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS);
     CF_OPERATION_PARAMETERS p{};
     p.ParamSize = BF_CF_SIZE_OF_OP_PARAM(TransferPlaceholders);
     // DISABLE_ON_DEMAND_POPULATION: this directory is now complete; later enumerations are
@@ -121,17 +124,11 @@ HRESULT TransferPlaceholders(const Request& r, CF_PLACEHOLDER_CREATE_INFO* entri
     return CfExecute(&op, &p);
 }
 
-// NOTIFY_DELETE / NOTIFY_RENAME are questions, not notifications: the platform holds the local
-// operation until we answer, and STATUS_SUCCESS lets it proceed while an error status makes it
-// fail for the user. Every such callback must be answered, otherwise the operation hangs until
-// the 60-second timeout.
+// NOTIFY_DELETE / NOTIFY_RENAME are questions: the platform holds the local operation until we
+// answer. Every such callback must be answered (with the matching ACK type), otherwise the
+// operation hangs until the 60-second timeout.
 HRESULT AckDelete(const Request& r, NTSTATUS status) {
-    CF_OPERATION_INFO op{};
-    op.StructSize = sizeof op;
-    op.Type = CF_OPERATION_TYPE_ACK_DELETE;
-    op.ConnectionKey = r.connectionKey;
-    op.TransferKey = r.transferKey;
-    op.RequestKey = r.requestKey;
+    const auto op = OperationInfo(r, CF_OPERATION_TYPE_ACK_DELETE);
     CF_OPERATION_PARAMETERS p{};
     p.ParamSize = BF_CF_SIZE_OF_OP_PARAM(AckDelete);
     p.AckDelete.Flags = CF_OPERATION_ACK_DELETE_FLAG_NONE;
@@ -140,12 +137,7 @@ HRESULT AckDelete(const Request& r, NTSTATUS status) {
 }
 
 HRESULT AckRename(const Request& r, NTSTATUS status) {
-    CF_OPERATION_INFO op{};
-    op.StructSize = sizeof op;
-    op.Type = CF_OPERATION_TYPE_ACK_RENAME;
-    op.ConnectionKey = r.connectionKey;
-    op.TransferKey = r.transferKey;
-    op.RequestKey = r.requestKey;
+    const auto op = OperationInfo(r, CF_OPERATION_TYPE_ACK_RENAME);
     CF_OPERATION_PARAMETERS p{};
     p.ParamSize = BF_CF_SIZE_OF_OP_PARAM(AckRename);
     p.AckRename.Flags = CF_OPERATION_ACK_RENAME_FLAG_NONE;
@@ -182,37 +174,37 @@ std::wstring NormalizePath(const std::wstring& path) {
 struct CloudProvider::Impl {
     std::wstring root;  // normalized in Connect()
     std::shared_ptr<IStorageProvider> storage;
-    ThreadPool pool;          // hydration and population: must stay responsive
-    ThreadPool mutations{2};  // remote deletes, copies
+    ProviderOptions options;
+    ThreadPool pool;  // hydration and population: must stay responsive
+
+    std::unique_ptr<sync::StateDb> db;
+    std::unique_ptr<SyncEngine> engine;
+    std::unique_ptr<sync::OperationQueue> queue;
+    std::unique_ptr<sync::NetworkMonitor> network;
+    std::unique_ptr<LocalChangeTracker> tracker;
+
     CF_CONNECTION_KEY connectionKey{};
     bool connected = false;
-    std::unique_ptr<LocalChangeTracker> tracker;
 
     std::mutex activeMutex;
     std::map<LONGLONG, std::shared_ptr<std::atomic<bool>>> active;  // TransferKey -> cancel flag
 
-    // Renames whose server-side copy is done, waiting for RENAME_COMPLETION (keyed by the
-    // lowercase new full path) to update identities and delete the old objects.
+    // Renames confirmed in NOTIFY_RENAME, waiting for RENAME_COMPLETION (keyed by the lowercase
+    // new full path). The move is queued only once the local rename really happened.
     struct PendingRename {
         bool isDirectory;
-        // A rename clears the renamed item's in-sync flag. If it was in sync before, restore it,
-        // or the watcher would re-upload an unchanged file. If it had unsaved-to-cloud edits,
-        // leave it so they still get uploaded.
-        bool wasInSync = false;
-        std::string oldKey;  // file key or folder prefix
-        std::string newKey;
-        std::vector<std::string> oldKeys;            // objects to delete after the move
-        std::map<std::string, std::string> newEtags;  // new key -> ETag
+        bool wasInSync;  // a rename clears the item's in-sync flag; restore it if nothing was pending
+        std::string oldKey, newKey;
     };
     std::mutex renameMutex;
     std::map<std::wstring, PendingRename> pendingRenames;
 
-    ProviderOptions options;
-
     Impl(std::wstring r, std::shared_ptr<IStorageProvider> s, ProviderOptions o)
-        : root(std::move(r)), storage(std::move(s)), pool(o.workerThreads), options(o) {}
+        : root(std::move(r)), storage(std::move(s)), options(std::move(o)), pool(options.workerThreads) {}
 
-    NTSTATUS DeleteRemote(const std::wstring& relative, bool isDirectory);
+    void Enqueue(const sync::Op& op) {
+        if (queue) queue->Enqueue(op);
+    }
 
     // Full path -> path relative to the sync root ("" for the root), nullopt if outside it.
     std::optional<std::wstring> Relative(const std::wstring& full) const {
@@ -226,10 +218,6 @@ struct CloudProvider::Impl {
         }
         return std::nullopt;
     }
-
-    void Delete(const Request& r, bool isDirectory);
-    void Rename(const Request& r, bool isDirectory, bool sourceInScope, bool targetInScope, std::wstring target);
-    void FinishRename(PendingRename pending, std::wstring newFullPath);
 
     void Track(const Request& r) {
         std::lock_guard lock(activeMutex);
@@ -285,35 +273,47 @@ struct CloudProvider::Impl {
         static_cast<Impl*>(info->CallbackContext)->Cancel(info);
     }
 
+    // Deletes and renames are allowed immediately and the remote side is queued: this is what
+    // makes them work offline, and large folder renames no longer race the 60-second timeout.
     static void CALLBACK OnNotifyDelete(const CF_CALLBACK_INFO* info, const CF_CALLBACK_PARAMETERS* params) {
         auto* self = static_cast<Impl*>(info->CallbackContext);
-        Request r = CopyRequest(info);
+        const Request r = CopyRequest(info);
         const bool isDir = params->Delete.Flags & CF_CALLBACK_DELETE_FLAG_IS_DIRECTORY;
-        if (!self->mutations.Post([self, r, isDir] { self->Delete(r, isDir); })) {
-            AckDelete(r, STATUS_CLOUD_FILE_PROVIDER_TERMINATED);
+        if (const auto relative = self->Relative(r.path); relative && !relative->empty()) {
+            self->Enqueue({0, sync::OpType::Delete, RelativePathToKey(*relative) + (isDir ? "/" : ""), {}, isDir});
         }
+        AckDelete(r, STATUS_SUCCESS);
     }
 
     static void CALLBACK OnNotifyRename(const CF_CALLBACK_INFO* info, const CF_CALLBACK_PARAMETERS* params) {
         auto* self = static_cast<Impl*>(info->CallbackContext);
-        Request r = CopyRequest(info);
+        const Request r = CopyRequest(info);
         const auto flags = params->Rename.Flags;
+        const bool isDir = flags & CF_CALLBACK_RENAME_FLAG_IS_DIRECTORY;
         // TargetPath is volume-relative like NormalizedPath ("\Users\...").
         std::wstring target = params->Rename.TargetPath ? params->Rename.TargetPath : L"";
         if (!target.empty() && target.front() == L'\\' && info->VolumeDosName) target = info->VolumeDosName + target;
-        if (!self->mutations.Post([self, r, flags, target] {
-                self->Rename(r, flags & CF_CALLBACK_RENAME_FLAG_IS_DIRECTORY, flags & CF_CALLBACK_RENAME_FLAG_SOURCE_IN_SCOPE,
-                             flags & CF_CALLBACK_RENAME_FLAG_TARGET_IN_SCOPE, target);
-            })) {
-            AckRename(r, STATUS_CLOUD_FILE_PROVIDER_TERMINATED);
+
+        const auto from = (flags & CF_CALLBACK_RENAME_FLAG_SOURCE_IN_SCOPE) ? self->Relative(r.path) : std::nullopt;
+        const auto to = (flags & CF_CALLBACK_RENAME_FLAG_TARGET_IN_SCOPE) ? self->Relative(target) : std::nullopt;
+        const std::string suffix = isDir ? "/" : "";
+        if (from && !from->empty() && !to) {
+            // Moved out of the folder (including to the Recycle Bin): gone from the bucket's view.
+            self->Enqueue({0, sync::OpType::Delete, RelativePathToKey(*from) + suffix, {}, isDir});
+        } else if (from && !from->empty() && to && !to->empty()) {
+            PendingRename pending{isDir, false, RelativePathToKey(*from) + suffix, RelativePathToKey(*to) + suffix};
+            if (const auto st = GetPathState(r.path)) pending.wasInSync = st->IsPlaceholder() && st->IsInSync();
+            std::lock_guard lock(self->renameMutex);
+            self->pendingRenames[Lower(target)] = std::move(pending);
         }
+        AckRename(r, STATUS_SUCCESS);
     }
 
     static void CALLBACK OnNotifyRenameCompletion(const CF_CALLBACK_INFO* info, const CF_CALLBACK_PARAMETERS*) {
         auto* self = static_cast<Impl*>(info->CallbackContext);
         std::wstring newPath = info->VolumeDosName ? info->VolumeDosName : L"";
         if (info->NormalizedPath) newPath += info->NormalizedPath;
-        std::optional<PendingRename> pending;
+        PendingRename pending;
         {
             std::lock_guard lock(self->renameMutex);
             auto it = self->pendingRenames.find(Lower(newPath));
@@ -321,7 +321,17 @@ struct CloudProvider::Impl {
             pending = std::move(it->second);
             self->pendingRenames.erase(it);
         }
-        self->mutations.Post([self, p = std::move(*pending), newPath]() mutable { self->FinishRename(std::move(p), newPath); });
+        if (pending.wasInSync) {
+            // Without this the watcher would see a not-in-sync file and upload it again in full.
+            HANDLE h = CreateFileW(newPath.c_str(), FILE_WRITE_ATTRIBUTES,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                   FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                CfSetInSyncState(h, CF_IN_SYNC_STATE_IN_SYNC, CF_SET_IN_SYNC_FLAG_NONE, nullptr);
+                CloseHandle(h);
+            }
+        }
+        self->Enqueue({0, sync::OpType::Move, pending.oldKey, pending.newKey, pending.isDirectory});
     }
 };
 
@@ -383,8 +393,13 @@ void CloudProvider::Impl::FetchData(const Request& r, int64_t requiredOffset, in
     NTSTATUS status = STATUS_CLOUD_FILE_UNSUCCESSFUL;
     if (!result) {
         status = ToNtStatus(result.error());
-        if (result.error().kind == ErrorKind::PreconditionFailed) {
-            LogWarn("hydration of " + id->key + ": object changed on the server since the placeholder was created");
+        const ErrorKind kind = result.error().kind;
+        if (kind == ErrorKind::PreconditionFailed || kind == ErrorKind::NotFound) {
+            // The object changed or vanished on the server since the placeholder was made: bring
+            // the placeholder up to date, so the next open gets the current version.
+            LogWarn("hydration of " + id->key + ": " +
+                    (kind == ErrorKind::NotFound ? "deleted" : "changed") + " on the server; refreshing");
+            Enqueue({0, sync::OpType::Refresh, id->key});
         } else {
             LogError("hydration of " + id->key + " failed: " + result.error().ToString());
         }
@@ -431,16 +446,15 @@ void CloudProvider::Impl::FetchPlaceholders(const Request& r) {
         std::wstring name;
         std::vector<uint8_t> identity;
         bool isDirectory;
-        int64_t size;
         LARGE_INTEGER time;
+        const storage::ObjectInfo* object;  // files only
     };
     std::vector<Entry> entries;
     entries.reserve(dirs.size() + files.size());
     std::set<std::wstring> seen;  // NTFS names are case-insensitive: "A.txt" and "a.txt" collide
     size_t skipped = 0;
 
-    auto add = [&](std::string_view segment, std::string key, std::string etag, bool isDir, int64_t size,
-                   TimePoint modified) {
+    auto add = [&](std::string_view segment, const std::string& key, bool isDir, const storage::ObjectInfo* object) {
         auto name = KeySegmentToFileName(segment);
         if (!name) {
             LogWarn("skipping '" + key + "': not a valid Windows file name");
@@ -454,25 +468,25 @@ void CloudProvider::Impl::FetchPlaceholders(const Request& r) {
             ++skipped;
             return;
         }
-        auto identity = EncodeIdentity({isDir, key, std::move(etag)});
+        auto identity = EncodeIdentity({isDir, key, object ? object->etag : std::string{}});
         if (identity.empty()) {
             LogWarn("skipping '" + key + "': key too long for a placeholder identity");
             ++skipped;
             return;
         }
-        entries.push_back({std::move(*name), std::move(identity), isDir, size, ToFileTime(modified)});
+        entries.push_back({std::move(*name), std::move(identity), isDir, ToFileTime(object ? object->lastModified : TimePoint{}),
+                           object});
     };
 
     for (const auto& d : dirs) {  // "photos/2024/" -> "2024"
         if (prefix.empty() && d == sync::kTrashPrefix) continue;  // the bucket trash is not shown
         std::string_view segment = std::string_view(d).substr(prefix.size());
         if (!segment.empty() && segment.back() == '/') segment.remove_suffix(1);
-        add(segment, d, {}, true, 0, {});
+        add(segment, d, true, nullptr);
     }
     for (const auto& f : files) {
         if (f.key.size() <= prefix.size() || f.key.back() == '/') continue;  // "folder/" marker objects
-        add(std::string_view(f.key).substr(prefix.size()), f.key, f.etag, false, static_cast<int64_t>(f.size),
-            f.lastModified);
+        add(std::string_view(f.key).substr(prefix.size()), f.key, false, &f);
     }
 
     std::vector<CF_PLACEHOLDER_CREATE_INFO> infos(entries.size());
@@ -485,7 +499,7 @@ void CloudProvider::Impl::FetchPlaceholders(const Request& r) {
         c.FsMetadata.BasicInfo.LastAccessTime = e.time;
         c.FsMetadata.BasicInfo.ChangeTime = e.time;
         c.FsMetadata.BasicInfo.FileAttributes = e.isDirectory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
-        c.FsMetadata.FileSize = Li(e.size);
+        c.FsMetadata.FileSize = Li(e.object ? static_cast<int64_t>(e.object->size) : 0);
         c.FileIdentity = e.identity.data();
         c.FileIdentityLength = static_cast<DWORD>(e.identity.size());
         // MARK_IN_SYNC: the placeholder matches the server. Directories are created WITHOUT
@@ -500,192 +514,49 @@ void CloudProvider::Impl::FetchPlaceholders(const Request& r) {
         return;
     }
     size_t failed = 0, createdDirs = 0;
+    std::vector<sync::ItemState> created;  // base versions for later conflict checks
     for (size_t i = 0; i < infos.size(); ++i) {
         if (entries[i].isDirectory) ++createdDirs;
-        if (FAILED(infos[i].Result) && infos[i].Result != HRESULT_FROM_WIN32(ERROR_FILE_EXISTS) &&
-            infos[i].Result != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
+        if (SUCCEEDED(infos[i].Result)) {
+            if (const auto* o = entries[i].object) {
+                created.push_back({o->key, o->etag, o->size, o->lastModified, sync::ItemStatus::InSync});
+            }
+        } else if (infos[i].Result != HRESULT_FROM_WIN32(ERROR_FILE_EXISTS) &&
+                   infos[i].Result != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
             LogWarn("placeholder '" + WideToUtf8(entries[i].name) + "' failed: " + Hex(infos[i].Result));
             ++failed;
         }
     }
+    if (db && !created.empty()) LogIfFailed(db->UpsertItems(created), "sync state");
     LogInfo("populated '" + (prefix.empty() ? std::string("/") : prefix) + "': " + std::to_string(createdDirs) +
             " folder(s), " + std::to_string(entries.size() - createdDirs) + " file(s)" +
             (skipped ? ", " + std::to_string(skipped) + " skipped" : "") +
             (failed ? ", " + std::to_string(failed) + " failed" : ""));
 }
 
-// Deletes (or moves to the bucket trash) the remote counterpart of a local path. Returns the
-// status to answer the platform with.
-NTSTATUS CloudProvider::Impl::DeleteRemote(const std::wstring& relative, bool isDirectory) {
-    // The key comes from the path, not the identity: the path is what the user sees and deletes.
-    const std::string key = RelativePathToKey(relative) + (isDirectory ? "/" : "");
-    // A folder deleted in Explorer has its children deleted first (each with its own callback),
-    // so this mostly handles the "name/" marker. Objects added on the server meanwhile go too:
-    // deleting a folder deletes it in the bucket.
-    Status st;
-    std::string where;
-    if (options.trashRetentionDays > 0) {
-        auto trashed = sync::MoveToTrash(*storage, key, isDirectory, std::chrono::system_clock::now());
-        if (trashed) {
-            where = " -> " + *trashed;
-        } else {
-            st = std::move(trashed).error();
-        }
-    } else {
-        st = isDirectory ? sync::DeletePrefix(*storage, key) : storage->Delete(key);
-    }
-    if (!st) {
-        // Refuse the local delete so the folder does not silently diverge from the bucket.
-        // (Stage 4 queues the remote delete instead, so deleting works offline.)
-        LogError("delete " + key + " failed, keeping the local copy: " + st.error().ToString());
-        return ToNtStatus(st.error());
-    }
-    LogInfo("deleted " + key + where);
-    return STATUS_SUCCESS;
-}
-
-void CloudProvider::Impl::Delete(const Request& r, bool isDirectory) {
-    const auto relative = Relative(r.path);
-    AckDelete(r, !relative || relative->empty() ? STATUS_SUCCESS : DeleteRemote(*relative, isDirectory));
-}
-
-void CloudProvider::Impl::Rename(const Request& r, bool isDirectory, bool sourceInScope, bool targetInScope,
-                                 std::wstring target) {
-    const auto from = sourceInScope ? Relative(r.path) : std::nullopt;
-    const auto to = targetInScope ? Relative(target) : std::nullopt;
-
-    if (from && !from->empty() && !to) {
-        // Moved out of the folder (including to the Recycle Bin): gone from the bucket's point of view.
-        AckRename(r, DeleteRemote(*from, isDirectory));
-        return;
-    }
-    if (!from || from->empty() || !to) {
-        AckRename(r, STATUS_SUCCESS);  // not ours (moved in from elsewhere): the watcher uploads it
-        return;
-    }
-
-    PendingRename pending;
-    pending.isDirectory = isDirectory;
-    if (const auto st = GetPathState(r.path)) pending.wasInSync = st->IsPlaceholder() && st->IsInSync();
-    pending.oldKey = RelativePathToKey(*from) + (isDirectory ? "/" : "");
-    pending.newKey = RelativePathToKey(*to) + (isDirectory ? "/" : "");
-
-    // S3 has no rename: copy now (server-side), delete the old objects once the local rename has
-    // completed. If copying fails, the local rename is refused and nothing changes for the user.
-    // Note: a folder rename copies every object inside it within the platform's 60-second
-    // window; very large folders can time out. Stage 4's queue removes that limit.
-    if (isDirectory) {
-        auto copied = sync::CopyPrefix(*storage, pending.oldKey, pending.newKey);
-        if (!copied) {
-            LogError("rename " + pending.oldKey + " -> " + pending.newKey + " failed: " + copied.error().ToString());
-            AckRename(r, ToNtStatus(copied.error()));
-            return;
-        }
-        pending.oldKeys = std::move(copied->sourceKeys);
-        pending.newEtags = std::move(copied->newEtags);
-    } else {
-        auto copied = storage->Copy(pending.oldKey, pending.newKey);
-        if (!copied) {
-            LogError("rename " + pending.oldKey + " -> " + pending.newKey + " failed: " + copied.error().ToString());
-            AckRename(r, ToNtStatus(copied.error()));
-            return;
-        }
-        pending.oldKeys = {pending.oldKey};
-        pending.newEtags[pending.newKey] = copied->etag;
-    }
-    {
-        std::lock_guard lock(renameMutex);
-        pendingRenames[Lower(target)] = pending;
-    }
-    LogInfo("rename " + pending.oldKey + " -> " + pending.newKey + ": copied");
-    if (const HRESULT hr = AckRename(r, STATUS_SUCCESS); FAILED(hr)) {
-        LogWarn("ACK_RENAME failed " + Hex(hr) + "; the old objects are kept");
-        std::lock_guard lock(renameMutex);
-        pendingRenames.erase(Lower(target));
-    }
-}
-
-void CloudProvider::Impl::FinishRename(PendingRename pending, std::wstring newFullPath) {
-    // Placeholders keep the old key in their identity; hydration uses it, so update every
-    // placeholder under the new path before the old objects disappear.
-    size_t updated = 0, failed = 0;
-    auto update = [&](const std::wstring& path, bool isDir, bool markInSync) {
-        const auto relative = Relative(path);
-        if (!relative) return;
-        std::string key = RelativePathToKey(*relative) + (isDir ? "/" : "");
-        std::string etag;
-        if (!isDir) {
-            const auto it = pending.newEtags.find(key);
-            if (it != pending.newEtags.end()) etag = it->second;
-        }
-        HANDLE h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            ++failed;
-            LogWarn("rename: cannot open " + WideToUtf8(path) + ": " + Win32Message(GetLastError()));
-            return;
-        }
-        const auto identity = EncodeIdentity({isDir, std::move(key), std::move(etag)});
-        const HRESULT hr =
-            CfUpdatePlaceholder(h, nullptr, identity.data(), static_cast<DWORD>(identity.size()), nullptr, 0,
-                                markInSync ? CF_UPDATE_FLAG_MARK_IN_SYNC : CF_UPDATE_FLAG_NONE, nullptr, nullptr);
-        CloseHandle(h);
-        if (FAILED(hr)) {
-            ++failed;
-            LogWarn("rename: identity update of " + WideToUtf8(path) + " failed " + Hex(hr));
-        } else {
-            ++updated;
-        }
-    };
-
-    update(newFullPath, pending.isDirectory, pending.wasInSync);
-    if (pending.isDirectory) {
-        // Walk local placeholders only; folders never populated (PARTIAL) have no local children.
-        std::vector<std::wstring> stack{newFullPath};
-        while (!stack.empty()) {
-            const std::wstring dir = std::move(stack.back());
-            stack.pop_back();
-            WIN32_FIND_DATAW fd;
-            HANDLE find = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch,
-                                           nullptr, FIND_FIRST_EX_LARGE_FETCH);
-            if (find == INVALID_HANDLE_VALUE) continue;
-            do {
-                const std::wstring_view name = fd.cFileName;
-                if (name == L"." || name == L"..") continue;
-                const std::wstring child = dir + L"\\" + std::wstring(name);
-                const PathState st{fd.dwFileAttributes, CfGetPlaceholderStateFromFindData(&fd)};
-                if (!st.IsPlaceholder()) continue;  // not uploaded yet: the watcher handles it
-                update(child, st.IsDirectory(), false);  // children keep their own in-sync state
-                if (st.IsDirectory() && !st.IsPartial()) stack.push_back(child);
-            } while (FindNextFileW(find, &fd));
-            FindClose(find);
-        }
-    }
-
-    if (failed) {
-        // Keep the old objects: a placeholder that still points at them can still be opened.
-        LogWarn("rename " + pending.oldKey + " -> " + pending.newKey + ": " + std::to_string(failed) +
-                " identity update(s) failed, old objects kept");
-        return;
-    }
-    if (auto st = sync::DeleteKeys(*storage, pending.oldKeys); !st) {
-        LogWarn("rename " + pending.oldKey + ": deleting old objects failed: " + st.error().ToString());
-    }
-    LogInfo("renamed " + pending.oldKey + " -> " + pending.newKey + " (" + std::to_string(pending.oldKeys.size()) +
-            " object(s), " + std::to_string(updated) + " placeholder(s) updated)");
-}
-
 CloudProvider::CloudProvider(std::wstring syncRootPath, std::shared_ptr<storage::IStorageProvider> storage,
                              ProviderOptions options)
-    : impl_(std::make_unique<Impl>(std::move(syncRootPath), std::move(storage), options)) {}
+    : impl_(std::make_unique<Impl>(std::move(syncRootPath), std::move(storage), std::move(options))) {}
 
 CloudProvider::~CloudProvider() {
     Disconnect();
 }
 
 Status CloudProvider::Connect() {
-    if (impl_->connected) return {};
+    Impl& m = *impl_;
+    if (m.connected) return {};
+    if (m.options.stateDbPath.empty()) return Error{ErrorKind::InvalidArgument, "no state database path"};
+    m.root = NormalizePath(m.root);
+
+    auto db = sync::StateDb::Open(m.options.stateDbPath);
+    if (!db) return std::move(db).error();
+    m.db = std::move(*db);
+    EngineOptions engineOptions;
+    engineOptions.trashRetentionDays = m.options.trashRetentionDays;
+    m.engine = std::make_unique<SyncEngine>(m.root, m.storage, *m.db, engineOptions,
+                                            [&m](const sync::Op& op) { m.Enqueue(op); });
+    m.queue = std::make_unique<sync::OperationQueue>(*m.db, [&m](const sync::Op& op) { return m.engine->Execute(op); });
+
     static const CF_CALLBACK_REGISTRATION kCallbacks[] = {
         {CF_CALLBACK_TYPE_FETCH_DATA, Impl::OnFetchData},
         {CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, Impl::OnCancelFetchData},
@@ -696,10 +567,9 @@ Status CloudProvider::Connect() {
         {CF_CALLBACK_TYPE_NOTIFY_RENAME_COMPLETION, Impl::OnNotifyRenameCompletion},
         CF_CALLBACK_REGISTRATION_END,
     };
-    impl_->root = NormalizePath(impl_->root);
-    const HRESULT hr = CfConnectSyncRoot(impl_->root.c_str(), kCallbacks, impl_.get(),
+    const HRESULT hr = CfConnectSyncRoot(m.root.c_str(), kCallbacks, &m,
                                          CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO | CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH,
-                                         &impl_->connectionKey);
+                                         &m.connectionKey);
     if (FAILED(hr)) {
         Error e{ErrorKind::Internal, "CfConnectSyncRoot failed: " + Win32Message(static_cast<uint32_t>(hr)) + " " + Hex(hr)};
         if (hr == HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)) {
@@ -707,36 +577,59 @@ Status CloudProvider::Connect() {
         }
         return e;
     }
-    impl_->connected = true;
-    if (impl_->options.trashRetentionDays > 0) {
-        impl_->mutations.Post([impl = impl_.get()] {
-            auto purged = sync::PurgeTrash(*impl->storage, std::chrono::system_clock::now(),
-                                           impl->options.trashRetentionDays);
+    m.connected = true;
+
+    if (const size_t pending = m.db->PendingCount()) {
+        LogInfo("resuming " + std::to_string(pending) + " queued operation(s) from the last session");
+    }
+    m.queue->Start();
+    m.network = std::make_unique<sync::NetworkMonitor>([&m] {
+        // Fires for every interface change (several per reconnect); resetting is cheap.
+        LogIfFailed(m.db->ResetBackoff(), "sync state");
+        m.queue->Wake();
+    });
+
+    if (m.options.trashRetentionDays > 0) {
+        m.pool.Post([&m] {
+            auto purged = sync::PurgeTrash(*m.storage, std::chrono::system_clock::now(), m.options.trashRetentionDays);
             if (!purged) {
                 LogWarn("trash cleanup failed: " + purged.error().ToString());
             } else if (purged->deleted) {
                 LogInfo("trash cleanup: removed " + std::to_string(purged->deleted) + " object(s) older than " +
-                        std::to_string(impl->options.trashRetentionDays) + " days");
+                        std::to_string(m.options.trashRetentionDays) + " days");
             }
         });
     }
-    impl_->tracker = std::make_unique<LocalChangeTracker>(impl_->root, impl_->storage);
-    return impl_->tracker->Start();
+    m.tracker = std::make_unique<LocalChangeTracker>(m.root, [&m](const sync::Op& op) { m.Enqueue(op); });
+    return m.tracker->Start();
 }
 
 void CloudProvider::Disconnect() {
-    if (!impl_->connected) return;
-    if (impl_->tracker) impl_->tracker->Stop();
+    Impl& m = *impl_;
+    if (!m.connected) return;
+    if (m.tracker) m.tracker->Stop();
+    m.network.reset();
     // After this returns no new callbacks arrive; outstanding requests are failed by the
     // platform, so our workers' late CfExecute calls just return an error.
-    CfDisconnectSyncRoot(impl_->connectionKey);
-    impl_->connected = false;
+    CfDisconnectSyncRoot(m.connectionKey);
+    m.connected = false;
     {
-        std::lock_guard lock(impl_->activeMutex);
-        for (auto& [key, flag] : impl_->active) flag->store(true);
+        std::lock_guard lock(m.activeMutex);
+        for (auto& [key, flag] : m.active) flag->store(true);
     }
-    impl_->mutations.Shutdown();
-    impl_->pool.Shutdown();
+    m.pool.Shutdown();
+    if (m.queue) m.queue->Stop();  // queued operations stay in the database for next time
+}
+
+void CloudProvider::RetryNow() {
+    if (!impl_->db || !impl_->queue) return;
+    LogIfFailed(impl_->db->ResetBackoff(), "sync state");
+    impl_->queue->Wake();
+}
+
+ProviderStatus CloudProvider::GetStatus() {
+    if (!impl_->db) return {};
+    return {impl_->db->PendingCount(), impl_->db->Failed().size()};
 }
 
 }  // namespace bf::cfapi

@@ -23,9 +23,14 @@ void Check(NTSTATUS status, const char* what) {
     }
 }
 
-BCRYPT_ALG_HANDLE OpenAlgorithm(ULONG flags) {
+BCRYPT_ALG_HANDLE OpenAlgorithm(ULONG flags, LPCWSTR algorithm = BCRYPT_SHA256_ALGORITHM) {
     BCRYPT_ALG_HANDLE alg = nullptr;
-    Check(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, flags), "OpenAlgorithmProvider");
+    Check(BCryptOpenAlgorithmProvider(&alg, algorithm, nullptr, flags), "OpenAlgorithmProvider");
+    return alg;
+}
+
+BCRYPT_ALG_HANDLE Md5Algorithm() {
+    static const BCRYPT_ALG_HANDLE alg = OpenAlgorithm(0, BCRYPT_MD5_ALGORITHM);
     return alg;
 }
 
@@ -77,6 +82,31 @@ Digest Sha256::Finish() {
     BCryptDestroyHash(hash);
     handle_ = nullptr;
     return out;
+}
+
+Md5::Md5() {
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    Check(BCryptCreateHash(Md5Algorithm(), &hash, nullptr, 0, nullptr, 0, 0), "CreateHash(MD5)");
+    handle_ = hash;
+}
+
+Md5::~Md5() {
+    if (handle_) BCryptDestroyHash(static_cast<BCRYPT_HASH_HANDLE>(handle_));
+}
+
+void Md5::Update(const void* data, size_t size) {
+    if (!handle_) throw std::logic_error("Md5::Update after Finish");
+    HashData(static_cast<BCRYPT_HASH_HANDLE>(handle_), data, size);
+}
+
+std::string Md5::FinishHex() {
+    if (!handle_) throw std::logic_error("Md5::FinishHex called twice");
+    uint8_t out[16];
+    auto hash = static_cast<BCRYPT_HASH_HANDLE>(handle_);
+    Check(BCryptFinishHash(hash, out, sizeof out, 0), "FinishHash(MD5)");
+    BCryptDestroyHash(hash);
+    handle_ = nullptr;
+    return HexEncode(out, sizeof out);
 }
 
 Digest Sha256Of(std::string_view data) {

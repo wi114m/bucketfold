@@ -59,6 +59,7 @@
     <ClCompile Include="s3_xml_test.cpp" />
     <ClCompile Include="sigv4_test.cpp" />
     <ClCompile Include="smoke_test.cpp" />
+    <ClCompile Include="sync_test.cpp" />
     <ClCompile Include="uri_test.cpp" />
   </ItemGroup>
   <ItemGroup>

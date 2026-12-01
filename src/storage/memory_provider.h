@@ -18,6 +18,8 @@ public:
     void Add(std::string key, std::string data, TimePoint lastModified = std::chrono::system_clock::now());
     // Simulates a slow link for GetRange (0 = unlimited).
     void SetBytesPerSecond(uint64_t bytesPerSecond) { bytesPerSecond_ = bytesPerSecond; }
+    // Simulates a network outage: every call fails with ErrorKind::Network.
+    void SetOffline(bool offline) { offline_ = offline; }
     size_t ObjectCount() const;
     std::vector<ObjectInfo> Snapshot() const;
     // Called (outside the lock) after every Put/Delete/Copy. The demo uses it to show the "bucket".
@@ -44,7 +46,13 @@ private:
     mutable std::mutex mutex_;
     std::map<std::string, Object> objects_;
     std::atomic<uint64_t> bytesPerSecond_{0};
+    std::atomic<bool> offline_{false};
     std::function<void()> onChange_;
+
+    std::optional<Error> Offline() const {
+        if (!offline_) return std::nullopt;
+        return Error{ErrorKind::Network, "simulated network outage", 0, {}, 12029};
+    }
 
     void Changed() const {
         if (onChange_) onChange_();

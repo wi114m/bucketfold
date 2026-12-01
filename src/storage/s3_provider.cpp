@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <charconv>
+#include <thread>
 
+#include "common/log.h"
 #include "storage/s3_xml.h"
 
 namespace bf::storage {
@@ -43,11 +45,6 @@ std::optional<ContentRange> ParseContentRange(std::string_view s) {
         if (!r.total) return std::nullopt;
     }
     return r;
-}
-
-Error NotYet(std::string_view what, int stage) {
-    return Error{ErrorKind::NotImplemented,
-                 std::string(what) + " is not implemented yet (planned for stage " + std::to_string(stage) + ")"};
 }
 
 }  // namespace
@@ -293,8 +290,89 @@ Result<PutResult> S3Provider::Put(std::string_view key, IUploadSource& source) {
     return result;
 }
 
-Result<PutResult> S3Provider::MultipartUpload(std::string_view, IUploadSource&, uint64_t, const ProgressCallback&) {
-    return NotYet("Multipart upload", 4);
+Result<std::string> S3Provider::HashRange(IUploadSource& source, uint64_t offset, uint64_t length) {
+    crypto::Sha256 hash;
+    std::vector<char> buffer(1 << 20);
+    for (uint64_t done = 0; done < length;) {
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(buffer.size(), length - done));
+        auto n = source.ReadAt(offset + done, std::span(buffer.data(), want));
+        if (!n) return std::move(n).error();
+        if (*n == 0) return Error{ErrorKind::Internal, "file shrank while uploading"};
+        hash.Update(buffer.data(), *n);
+        done += *n;
+    }
+    return crypto::ToHex(hash.Finish());
+}
+
+Result<PutResult> S3Provider::MultipartUpload(std::string_view key, IUploadSource& source, uint64_t partSize,
+                                              const ProgressCallback& progress) {
+    if (key.empty()) return Error{ErrorKind::InvalidArgument, "multipart upload needs an object key"};
+    const uint64_t size = source.Size();
+    // S3 rules: parts of at least 5 MiB (except the last), at most 10,000 parts, 5 GiB per part.
+    constexpr uint64_t kMinPart = 5ull << 20, kMaxParts = 10'000;
+    partSize = std::max({partSize, kMinPart, (size + kMaxParts - 1) / kMaxParts});
+    if (partSize > (5ull << 30)) return Error{ErrorKind::InvalidArgument, "object too large for multipart upload"};
+
+    // 1. CreateMultipartUpload: POST /key?uploads
+    auto init = transport_->Send(BuildRequest("POST", key, {{"uploads", ""}}, {{"content-type", "application/octet-stream"}},
+                                              kEmptyPayloadHash),
+                                 nullptr);
+    if (!init) return std::move(init).error();
+    if (init->status != 200) return MapError(*init, key);
+    auto uploadId = ParseInitiateMultipartUpload(init->body);
+    if (!uploadId) return std::move(uploadId).error();
+
+    // Unfinished uploads keep their parts (and their storage cost) until aborted.
+    auto abort = [&](Error why) -> Error {
+        auto r = transport_->Send(BuildRequest("DELETE", key, {{"uploadId", *uploadId}}, {}, kEmptyPayloadHash), nullptr);
+        if (!r || (r->status != 204 && r->status != 200)) {
+            why.message += " (AbortMultipartUpload also failed; set a bucket lifecycle rule to clean up incomplete uploads)";
+        }
+        return why;
+    };
+
+    // 2. UploadPart for each part, each with its own payload hash and a few local retries.
+    std::vector<std::string> etags;
+    const uint64_t parts = size == 0 ? 1 : (size + partSize - 1) / partSize;
+    for (uint64_t part = 0; part < parts; ++part) {
+        const uint64_t offset = part * partSize;
+        const uint64_t length = std::min(partSize, size - offset);
+        auto hash = HashRange(source, offset, length);
+        if (!hash) return abort(std::move(hash).error());
+
+        Result<HttpResponse> response = Error{ErrorKind::Internal, "not sent"};
+        for (int attempt = 1; attempt <= 3; ++attempt) {
+            auto request = BuildRequest(
+                "PUT", key, {{"partNumber", std::to_string(part + 1)}, {"uploadId", *uploadId}}, {}, *hash);
+            request.bodySize = length;
+            // Never read past this part, whatever buffer size the transport asks with.
+            request.bodySource = [&source, offset, length](uint64_t o, std::span<char> out) -> Result<size_t> {
+                if (o >= length) return size_t{0};
+                return source.ReadAt(offset + o, out.first(static_cast<size_t>(std::min<uint64_t>(out.size(), length - o))));
+            };
+            response = transport_->Send(request, nullptr);
+            if (response && response->status == 200) break;
+            const Error e = response ? MapError(*response, key) : response.error();
+            if (!e.IsRetryable() || attempt == 3) return abort(e);
+            LogWarn("part " + std::to_string(part + 1) + " of " + std::string(key) + " failed, retrying: " + e.ToString());
+            std::this_thread::sleep_for(std::chrono::seconds(attempt));
+        }
+        const auto* etag = response->FindHeader("etag");
+        if (!etag) return abort(Error{ErrorKind::Parse, "UploadPart response without ETag"});
+        etags.push_back(StripQuotes(*etag));
+        if (progress && !progress(offset + length, size)) return abort(Error{ErrorKind::Cancelled, "upload cancelled"});
+    }
+
+    // 3. CompleteMultipartUpload: POST /key?uploadId=... with the part list.
+    auto request = BuildRequest("POST", key, {{"uploadId", *uploadId}}, {{"content-type", "application/xml"}},
+                                crypto::Sha256Hex(BuildCompleteMultipartUpload(etags)));
+    request.body = BuildCompleteMultipartUpload(etags);
+    auto done = transport_->Send(request, nullptr);
+    if (!done) return abort(std::move(done).error());
+    if (done->status != 200) return abort(MapError(*done, key));
+    auto etag = ParseCompleteMultipartUpload(done->body);
+    if (!etag) return abort(std::move(etag).error());
+    return PutResult{std::move(*etag)};
 }
 
 Status S3Provider::Delete(std::string_view key) {
