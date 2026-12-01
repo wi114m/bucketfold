@@ -4,6 +4,12 @@
     <Filter Include="common">
       <UniqueIdentifier>{5A0C3F1E-7B2D-4C8A-9E61-2F4D8B7C1A01}</UniqueIdentifier>
     </Filter>
+    <Filter Include="config">
+      <UniqueIdentifier>{5A0C3F1E-7B2D-4C8A-9E61-2F4D8B7C1A05}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="core">
+      <UniqueIdentifier>{5A0C3F1E-7B2D-4C8A-9E61-2F4D8B7C1A06}</UniqueIdentifier>
+    </Filter>
     <Filter Include="core\cfapi">
       <UniqueIdentifier>{5A0C3F1E-7B2D-4C8A-9E61-2F4D8B7C1A03}</UniqueIdentifier>
     </Filter>
@@ -16,6 +22,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="common\datetime.cpp"><Filter>common</Filter></ClCompile>
+    <ClCompile Include="config\config.cpp"><Filter>config</Filter></ClCompile>
+    <ClCompile Include="config\credentials.cpp"><Filter>config</Filter></ClCompile>
+    <ClCompile Include="core\mount_manager.cpp"><Filter>core</Filter></ClCompile>
     <ClCompile Include="common\log.cpp"><Filter>common</Filter></ClCompile>
     <ClCompile Include="core\cfapi\change_tracker.cpp"><Filter>core\cfapi</Filter></ClCompile>
     <ClCompile Include="core\cfapi\cloud_provider.cpp"><Filter>core\cfapi</Filter></ClCompile>
@@ -41,6 +50,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="common\datetime.h"><Filter>common</Filter></ClInclude>
+    <ClInclude Include="config\config.h"><Filter>config</Filter></ClInclude>
+    <ClInclude Include="config\credentials.h"><Filter>config</Filter></ClInclude>
+    <ClInclude Include="core\mount_manager.h"><Filter>core</Filter></ClInclude>
     <ClInclude Include="common\log.h"><Filter>common</Filter></ClInclude>
     <ClInclude Include="common\thread_pool.h"><Filter>common</Filter></ClInclude>
     <ClInclude Include="core\cfapi\cfapi_include.h"><Filter>core\cfapi</Filter></ClInclude>

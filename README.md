@@ -7,10 +7,40 @@ icons and an entry in the navigation pane.
 Built directly on the Windows **Cloud Files API** (`cfapi`) and **WinHTTP**, with no kernel driver,
 no WinFsp and no AWS SDK.
 
-> **Status:** early development (stage 4). Two-way sync through a persistent queue: works
-> offline and catches up when the network returns; conflicts never overwrite anything;
-> multipart uploads for files over 8 MB. Not yet: noticing changes made on the server to
-> folders that are already open (a changed file is refreshed when it is opened).
+> **Status:** early development (stage 5). Several buckets at once, each its own folder; keys in
+> Windows Credential Manager; two-way sync through a persistent queue that works offline;
+> conflicts never overwrite anything. Not yet: a tray app (run from a console for now), and
+> noticing changes made on the server to folders that are already open (a changed file is
+> refreshed when it is opened).
+
+## Setting up
+
+Each bucket is a **profile**: one folder in Explorer (`%USERPROFILE%\Bucketfold - <name>`, also
+in the navigation pane).
+
+```bat
+bucketfold profile add "Photos" --endpoint https://s3.eu-central-003.backblazeb2.com ^
+    --region eu-central-003 --bucket my-photos
+bucketfold profile list
+bucketfold run
+```
+
+`profile add` asks for the access key ID and the secret key (the secret is not echoed), tests
+them against the bucket and stores them in **Windows Credential Manager** as
+`Bucketfold/<profile id>` (Control Panel → Credential Manager → Windows Credentials). Keys are
+never written to the config file, never taken from the command line, and never logged.
+`bucketfold profile keys <name>` replaces them; `bucketfold profile remove <name>` unregisters the
+folder and deletes its keys (nothing is deleted from the bucket, and the local folder is left).
+
+Options: `--region` (default `us-east-1`; Cloudflare R2: `auto`), `--path-style 0|1` (default 1),
+`--trash-days N` (default 30, 0 = permanent deletes), `--folder <path>`, `--no-check`.
+`--endpoint demo://` creates a profile backed by built-in sample files, no keys needed.
+
+`bucketfold run` keeps all profiles available until you press Ctrl+C. Profiles are independent:
+one with wrong keys or an unreachable server does not affect the others.
+
+Files: settings in `%APPDATA%\Bucketfold\config.json`; logs and sync state (per profile) in
+`%LOCALAPPDATA%\Bucketfold\`.
 
 ## How sync works
 
@@ -27,7 +57,7 @@ no WinFsp and no AWS SDK.
   remain. (Add a lifecycle rule "abort incomplete multipart uploads" to the bucket anyway, in
   case the app is killed mid-upload.)
 - Log: `%LOCALAPPDATA%\Bucketfold\logs\bucketfold.log` (rotated at 5 MB). `BF_LOG=debug` for detail.
->
+
 ## Deleted files: the bucket trash
 
 Files that were never downloaded cannot go to the Windows Recycle Bin, so Bucketfold keeps its
@@ -38,7 +68,8 @@ own trash in the bucket. Deleting a file or folder moves it to
 ```
 
 (hidden in Explorer). Entries older than 30 days are purged when the folder is mounted.
-`BF_TRASH_DAYS` changes the period; `BF_TRASH_DAYS=0` turns the trash off and deletes immediately.
+The profile option `--trash-days` changes the period; `--trash-days 0` turns the trash off and
+deletes immediately.
 To restore a file, copy it back out of `.bucketfold-trash/` with any S3 tool. Trashed objects
 still count towards your storage until they are purged.
 
@@ -81,25 +112,16 @@ msbuild Bucketfold.sln /m /p:Configuration=Debug /p:Platform=x64
 build\x64\Debug\BucketfoldTests.exe
 ```
 
-## Developer CLI (temporary)
-
-Until the tray app exists, `bucketfold.exe` can talk to a bucket directly. Settings come from
-environment variables (a test tool only: the real app will keep keys in Windows Credential Manager).
+## Looking at a bucket directly
 
 ```bat
-set BF_ENDPOINT=http://localhost:9000
-set BF_REGION=us-east-1
-set BF_BUCKET=test
-set BF_ACCESS_KEY=...
-set BF_SECRET_KEY=...
-set BF_PATH_STYLE=1
-
-bucketfold mount                   & rem the bucket as an Explorer folder
-bucketfold ls                      & rem one folder level
-bucketfold ls -r photos/           & rem recursive
-bucketfold head photos/a.jpg
-bucketfold get photos/a.jpg a.jpg 0 1024
+bucketfold ls --profile Photos              & rem one folder level
+bucketfold ls --profile Photos -r 2024/     & rem recursive
+bucketfold head --profile Photos 2024/a.jpg
+bucketfold get --profile Photos 2024/a.jpg a.jpg 0 1024
 ```
+
+With a single profile `--profile` can be left out.
 
 ## Repository layout
 
@@ -112,6 +134,8 @@ bucketfold get photos/a.jpg a.jpg 0 1024
 | `src/storage/`      | `IStorageProvider`, S3 client (WinHTTP, SigV4 via BCrypt, XmlLite), in-memory provider |
 | `src/core/cfapi/`   | Sync root registration, placeholders, hydration, change tracking (Cloud Files API) |
 | `src/sync/`         | State DB + operation queue (SQLite), retries, conflict rules, folder move/delete, trash |
+| `src/config/`       | Profiles (JSON config) and access keys (Windows Credential Manager) |
+| `src/core/`         | `MountManager`: one sync root per profile                       |
 | `tools/`            | Helper scripts (icon generator)                                |
 | `props/Common.props`| C++ settings shared by all projects (C++20, warnings, defines)  |
 | `Directory.Build.*` | Output folders and vcpkg integration                           |

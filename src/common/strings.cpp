@@ -37,6 +37,11 @@ std::string_view TrimAscii(std::string_view s) {
     return s;
 }
 
+std::string_view StripUtf8Bom(std::string_view s) {
+    if (s.starts_with("\xEF\xBB\xBF")) s.remove_prefix(3);
+    return s;
+}
+
 bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); ++i) {

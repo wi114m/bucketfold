@@ -13,6 +13,9 @@ std::string WideToUtf8(std::wstring_view wide);
 
 std::string ToLowerAscii(std::string_view s);
 std::string_view TrimAscii(std::string_view s);
+// Removes a leading UTF-8 byte order mark (EF BB BF). PowerShell adds one when piping text into
+// a native program; left in, it would become part of an access key.
+std::string_view StripUtf8Bom(std::string_view s);
 bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b);
 
 // Lowercase hex, as required by SigV4.

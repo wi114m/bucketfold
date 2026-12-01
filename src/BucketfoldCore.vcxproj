@@ -42,6 +42,9 @@
   <PropertyGroup Label="UserMacros" />
   <ItemGroup>
     <ClCompile Include="common\datetime.cpp" />
+    <ClCompile Include="config\config.cpp" />
+    <ClCompile Include="config\credentials.cpp" />
+    <ClCompile Include="core\mount_manager.cpp" />
     <ClCompile Include="common\log.cpp" />
     <ClCompile Include="core\cfapi\change_tracker.cpp" />
     <ClCompile Include="core\cfapi\cloud_provider.cpp" />
@@ -67,6 +70,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="common\datetime.h" />
+    <ClInclude Include="config\config.h" />
+    <ClInclude Include="config\credentials.h" />
+    <ClInclude Include="core\mount_manager.h" />
     <ClInclude Include="common\log.h" />
     <ClInclude Include="common\thread_pool.h" />
     <ClInclude Include="core\cfapi\cfapi_include.h" />
