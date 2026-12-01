@@ -50,7 +50,18 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="crypto_test.cpp" />
+    <ClCompile Include="datetime_test.cpp" />
+    <ClCompile Include="s3_provider_test.cpp" />
+    <ClCompile Include="s3_xml_test.cpp" />
+    <ClCompile Include="sigv4_test.cpp" />
     <ClCompile Include="smoke_test.cpp" />
+    <ClCompile Include="uri_test.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\src\BucketfoldCore.vcxproj">
+      <Project>{B6EC8723-6AF2-4743-945D-9989127E4D3C}</Project>
+    </ProjectReference>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

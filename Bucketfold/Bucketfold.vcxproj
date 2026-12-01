@@ -59,7 +59,9 @@
     <ClCompile Include="Bucketfold.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="..\src\common\version.h" />
+    <ProjectReference Include="..\src\BucketfoldCore.vcxproj">
+      <Project>{B6EC8723-6AF2-4743-945D-9989127E4D3C}</Project>
+    </ProjectReference>
   </ItemGroup>
   <ItemGroup>
     <None Include="bucketfold.manifest" />

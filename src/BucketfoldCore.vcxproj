@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- All Bucketfold logic as a static library, shared by the app and the tests. -->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectGuid>{B6EC8723-6AF2-4743-945D-9989127E4D3C}</ProjectGuid>
+    <RootNamespace>BucketfoldCore</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="Configuration">
+    <UseDebugLibraries>true</UseDebugLibraries>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)'=='Release'" Label="Configuration">
+    <UseDebugLibraries>false</UseDebugLibraries>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="ExtensionSettings">
+  </ImportGroup>
+  <ImportGroup Label="Shared">
+  </ImportGroup>
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+    <Import Project="..\props\Common.props" />
+  </ImportGroup>
+  <PropertyGroup Label="UserMacros" />
+  <ItemGroup>
+    <ClCompile Include="common\datetime.cpp" />
+    <ClCompile Include="common\result.cpp" />
+    <ClCompile Include="common\strings.cpp" />
+    <ClCompile Include="storage\crypto.cpp" />
+    <ClCompile Include="storage\s3_provider.cpp" />
+    <ClCompile Include="storage\s3_xml.cpp" />
+    <ClCompile Include="storage\sigv4.cpp" />
+    <ClCompile Include="storage\uri.cpp" />
+    <ClCompile Include="storage\winhttp_transport.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="common\datetime.h" />
+    <ClInclude Include="common\result.h" />
+    <ClInclude Include="common\strings.h" />
+    <ClInclude Include="common\version.h" />
+    <ClInclude Include="storage\crypto.h" />
+    <ClInclude Include="storage\http.h" />
+    <ClInclude Include="storage\s3_provider.h" />
+    <ClInclude Include="storage\s3_xml.h" />
+    <ClInclude Include="storage\sigv4.h" />
+    <ClInclude Include="storage\storage_provider.h" />
+    <ClInclude Include="storage\uri.h" />
+    <ClInclude Include="storage\winhttp_transport.h" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ImportGroup Label="ExtensionTargets">
+  </ImportGroup>
+</Project>

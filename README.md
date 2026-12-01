@@ -7,7 +7,7 @@ icons and an entry in the navigation pane.
 Built directly on the Windows **Cloud Files API** (`cfapi`) and **WinHTTP**, with no kernel driver,
 no WinFsp and no AWS SDK.
 
-> **Status:** early development (stage 0, skeleton only). Nothing usable yet.
+> **Status:** early development (stage 1: S3 client). No Explorer integration yet.
 
 ## Building
 
@@ -30,13 +30,34 @@ msbuild Bucketfold.sln /m /p:Configuration=Debug /p:Platform=x64
 build\x64\Debug\BucketfoldTests.exe
 ```
 
+## Developer CLI (temporary)
+
+Until the tray app exists, `bucketfold.exe` can talk to a bucket directly. Settings come from
+environment variables (a test tool only: the real app will keep keys in Windows Credential Manager).
+
+```bat
+set BF_ENDPOINT=http://localhost:9000
+set BF_REGION=us-east-1
+set BF_BUCKET=test
+set BF_ACCESS_KEY=...
+set BF_SECRET_KEY=...
+set BF_PATH_STYLE=1
+
+bucketfold ls                      & rem one folder level
+bucketfold ls -r photos/           & rem recursive
+bucketfold head photos/a.jpg
+bucketfold get photos/a.jpg a.jpg 0 1024
+```
+
 ## Repository layout
 
 | Path                | Purpose                                                        |
 |---------------------|----------------------------------------------------------------|
 | `Bucketfold/`       | The executable project (entry point)                           |
 | `Tests/`            | Unit tests (GoogleTest)                                        |
-| `src/`              | Shared source code, grouped by module (filled in later stages) |
+| `src/`              | `BucketfoldCore` static library: all logic, grouped by module  |
+| `src/common/`       | Result/Error, UTF-8 strings, date/time                         |
+| `src/storage/`      | `IStorageProvider`, S3 client (WinHTTP, SigV4 via BCrypt, XmlLite) |
 | `props/Common.props`| C++ settings shared by all projects (C++20, warnings, defines)  |
 | `Directory.Build.*` | Output folders and vcpkg integration                           |
 | `vcpkg.json`        | Dependency manifest                                            |

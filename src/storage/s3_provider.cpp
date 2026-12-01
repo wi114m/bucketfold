@@ -1,0 +1,279 @@
+#include "storage/s3_provider.h"
+
+#include <algorithm>
+#include <charconv>
+
+#include "storage/s3_xml.h"
+
+namespace bf::storage {
+namespace {
+
+// SHA-256 of an empty body: GET/HEAD/DELETE requests.
+constexpr std::string_view kEmptyPayloadHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+std::optional<uint64_t> ParseU64(std::string_view s) {
+    uint64_t v = 0;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) return std::nullopt;
+    return v;
+}
+
+std::string StripQuotes(std::string_view s) {
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') s = s.substr(1, s.size() - 2);
+    return std::string(s);
+}
+
+// "bytes 100-199/1000" (total may be "*").
+struct ContentRange {
+    uint64_t first = 0, last = 0;
+    std::optional<uint64_t> total;
+};
+std::optional<ContentRange> ParseContentRange(std::string_view s) {
+    if (!s.starts_with("bytes ")) return std::nullopt;
+    s.remove_prefix(6);
+    const size_t dash = s.find('-');
+    const size_t slash = s.find('/');
+    if (dash == std::string_view::npos || slash == std::string_view::npos || dash > slash) return std::nullopt;
+    auto first = ParseU64(s.substr(0, dash));
+    auto last = ParseU64(s.substr(dash + 1, slash - dash - 1));
+    if (!first || !last || *last < *first) return std::nullopt;
+    ContentRange r{*first, *last, std::nullopt};
+    if (s.substr(slash + 1) != "*") {
+        r.total = ParseU64(s.substr(slash + 1));
+        if (!r.total) return std::nullopt;
+    }
+    return r;
+}
+
+Error NotYet(std::string_view what, int stage) {
+    return Error{ErrorKind::NotImplemented,
+                 std::string(what) + " is not implemented yet (planned for stage " + std::to_string(stage) + ")"};
+}
+
+}  // namespace
+
+Result<std::unique_ptr<S3Provider>> S3Provider::Create(S3Config config, sigv4::Credentials credentials,
+                                                       std::shared_ptr<IHttpTransport> transport, Clock clock) {
+    if (config.bucket.empty()) return Error{ErrorKind::InvalidArgument, "bucket name is empty"};
+    if (config.region.empty()) return Error{ErrorKind::InvalidArgument, "region is empty (use us-east-1 or auto)"};
+    if (credentials.accessKeyId.empty() || credentials.secretAccessKey.empty()) {
+        return Error{ErrorKind::InvalidArgument, "access key ID or secret key is empty"};
+    }
+    if (!transport) return Error{ErrorKind::InvalidArgument, "no HTTP transport"};
+    auto endpoint = ParseEndpoint(config.endpoint);
+    if (!endpoint) return std::move(endpoint).error();
+    if (!clock) clock = [] { return std::chrono::system_clock::now(); };
+    return std::unique_ptr<S3Provider>(new S3Provider(std::move(config), std::move(*endpoint),
+                                                      std::move(credentials), std::move(transport),
+                                                      std::move(clock)));
+}
+
+S3Provider::S3Provider(S3Config config, Endpoint endpoint, sigv4::Credentials credentials,
+                       std::shared_ptr<IHttpTransport> transport, Clock clock)
+    : config_(std::move(config)),
+      endpoint_(std::move(endpoint)),
+      credentials_(std::move(credentials)),
+      transport_(std::move(transport)),
+      clock_(std::move(clock)) {}
+
+HttpRequest S3Provider::BuildRequest(std::string_view method, std::string_view key,
+                                     std::vector<sigv4::QueryParam> query, std::vector<HttpHeader> headers,
+                                     std::string_view payloadHash) const {
+    Endpoint target = endpoint_;
+    std::string path;
+    if (config_.pathStyle) {
+        path = "/" + UriEncode(config_.bucket, true);
+        if (!key.empty()) path += "/" + UriEncode(key, false);
+    } else {
+        // Note: bucket names with dots break TLS here (*.s3.amazonaws.com wildcard); use path-style.
+        target.host = config_.bucket + "." + endpoint_.host;
+        path = "/" + UriEncode(key, false);
+    }
+
+    const std::string amzDate = FormatAmzDate(clock_());
+    headers.push_back({"x-amz-date", amzDate});
+    headers.push_back({"x-amz-content-sha256", std::string(payloadHash)});
+    if (!credentials_.sessionToken.empty()) headers.push_back({"x-amz-security-token", credentials_.sessionToken});
+
+    // Every header we send is signed (host is added by WinHTTP from host:port, same value).
+    sigv4::SigningInput in;
+    in.method = std::string(method);
+    in.canonicalUri = path;
+    in.query = query;
+    in.payloadHash = std::string(payloadHash);
+    in.amzDate = amzDate;
+    in.region = config_.region;
+    in.headers.emplace_back("host", target.HostHeader());
+    for (const auto& h : headers) in.headers.emplace_back(h.name, h.value);
+    const auto signature = sigv4::Sign(in, credentials_);
+    headers.push_back({"Authorization", signature.authorization});
+
+    HttpRequest req;
+    req.method = std::string(method);
+    req.secure = target.secure;
+    req.host = target.host;
+    req.port = target.port;
+    const std::string queryString = sigv4::CanonicalQueryString(query);
+    req.target = queryString.empty() ? path : path + "?" + queryString;
+    req.headers = std::move(headers);
+    return req;
+}
+
+Error S3Provider::MapError(const HttpResponse& response, std::string_view key) const {
+    Error e;
+    e.httpStatus = response.status;
+    const auto info = ParseS3Error(response.body);
+    if (info) e.s3Code = info->code;
+
+    switch (response.status) {
+        case 401:
+        case 403: e.kind = ErrorKind::Auth; break;
+        case 404: e.kind = ErrorKind::NotFound; break;
+        case 412: e.kind = ErrorKind::PreconditionFailed; break;
+        default: e.kind = ErrorKind::Http; break;
+    }
+
+    e.message = "HTTP " + std::to_string(response.status);
+    if (info && !info->code.empty()) e.message += " " + info->code;
+    if (info && !info->message.empty()) e.message += ": " + info->message;
+    if (!key.empty()) e.message += " [key: " + std::string(key) + "]";
+
+    // Hints for the mistakes people actually make when configuring an S3-compatible service.
+    if (e.s3Code == "SignatureDoesNotMatch") {
+        e.message += " (check the secret key and the region)";
+    } else if (e.s3Code == "InvalidAccessKeyId") {
+        e.message += " (check the access key ID)";
+    } else if (e.s3Code == "RequestTimeTooSkewed") {
+        e.message += " (the computer clock is wrong; sync it)";
+    } else if (e.s3Code == "AuthorizationHeaderMalformed" || response.status == 301) {
+        e.message += " (wrong region or endpoint for this bucket; try path-style addressing)";
+    } else if (e.s3Code == "NoSuchBucket") {
+        e.message += " (check the bucket name)";
+    }
+    return e;
+}
+
+Result<ListPage> S3Provider::List(const ListRequest& request) {
+    std::vector<sigv4::QueryParam> query{{"list-type", "2"}, {"max-keys", std::to_string(request.maxKeys)}};
+    if (!request.prefix.empty()) query.emplace_back("prefix", request.prefix);
+    if (!request.delimiter.empty()) query.emplace_back("delimiter", request.delimiter);
+    if (!request.continuationToken.empty()) query.emplace_back("continuation-token", request.continuationToken);
+
+    auto response = transport_->Send(BuildRequest("GET", {}, std::move(query), {}, kEmptyPayloadHash), nullptr);
+    if (!response) return std::move(response).error();
+    if (response->status != 200) return MapError(*response, {});
+    return ParseListObjectsV2(response->body);
+}
+
+Result<ObjectInfo> S3Provider::Head(std::string_view key) {
+    if (key.empty()) return Error{ErrorKind::InvalidArgument, "HEAD needs an object key"};
+    auto response = transport_->Send(BuildRequest("HEAD", key, {}, {}, kEmptyPayloadHash), nullptr);
+    if (!response) return std::move(response).error();
+    if (response->status != 200) return MapError(*response, key);  // HEAD errors have no body
+
+    ObjectInfo info;
+    info.key = std::string(key);
+    if (auto* v = response->FindHeader("content-length")) info.size = ParseU64(*v).value_or(0);
+    if (auto* v = response->FindHeader("etag")) info.etag = StripQuotes(*v);
+    if (auto* v = response->FindHeader("last-modified")) info.lastModified = ParseHttpDate(*v).value_or(TimePoint{});
+    if (auto* v = response->FindHeader("x-amz-storage-class")) info.storageClass = *v;
+    return info;
+}
+
+Result<RangeResult> S3Provider::GetRange(const RangeRequest& request, const DataSink& sink) {
+    if (request.key.empty()) return Error{ErrorKind::InvalidArgument, "GET needs an object key"};
+    if (request.length && *request.length == 0) return RangeResult{};
+
+    std::vector<HttpHeader> headers;
+    const bool ranged = request.offset > 0 || request.length.has_value();
+    if (ranged) {
+        std::string range = "bytes=" + std::to_string(request.offset) + "-";
+        if (request.length) range += std::to_string(request.offset + *request.length - 1);
+        headers.push_back({"range", range});
+    }
+    if (!request.ifMatch.empty()) headers.push_back({"if-match", "\"" + request.ifMatch + "\""});
+
+    RangeResult result;
+    uint64_t expected = 0;       // bytes the server said it will send
+    uint64_t remaining = UINT64_MAX;  // cap when a server ignores Range and sends the whole object
+    bool reachedCap = false;
+    bool sinkCancelled = false;
+    std::optional<Error> protocolError;
+
+    BodyStream stream;
+    stream.onResponse = [&](const HttpResponse& head) {
+        if (auto* v = head.FindHeader("etag")) result.etag = StripQuotes(*v);
+        const auto contentLength = head.FindHeader("content-length");
+        if (head.status == 206) {
+            const auto* cr = head.FindHeader("content-range");
+            const auto parsed = cr ? ParseContentRange(*cr) : std::nullopt;
+            if (!parsed || parsed->first != request.offset) {
+                protocolError = Error{ErrorKind::Parse, "206 response with bad Content-Range"};
+                return BodyAction::Abort;
+            }
+            expected = parsed->last - parsed->first + 1;
+            result.objectSize = parsed->total.value_or(0);
+            return BodyAction::Stream;
+        }
+        if (head.status == 200) {
+            // Full object. Only acceptable if we asked from offset 0 (some servers answer a
+            // whole-object range with 200); then send the caller just the part it asked for.
+            if (request.offset > 0) {
+                protocolError = Error{ErrorKind::Http, "server ignored the Range header (HTTP 200)"};
+                return BodyAction::Abort;
+            }
+            result.objectSize = contentLength ? ParseU64(*contentLength).value_or(0) : 0;
+            expected = request.length ? std::min(*request.length, result.objectSize) : result.objectSize;
+            remaining = expected;
+            return BodyAction::Stream;
+        }
+        return BodyAction::Buffer;  // error body, parsed by MapError
+    };
+    stream.onData = [&](std::string_view chunk) {
+        if (chunk.size() > remaining) chunk = chunk.substr(0, static_cast<size_t>(remaining));
+        result.bytesReceived += chunk.size();
+        if (remaining != UINT64_MAX) remaining -= chunk.size();
+        if (!chunk.empty() && !sink(chunk)) {
+            sinkCancelled = true;
+            return false;
+        }
+        if (remaining == 0) {
+            reachedCap = true;
+            return false;
+        }
+        return true;
+    };
+
+    auto response = transport_->Send(BuildRequest("GET", request.key, {}, std::move(headers), kEmptyPayloadHash),
+                                     &stream);
+    if (protocolError) return *protocolError;
+    if (!response) {
+        if (reachedCap) return result;
+        if (sinkCancelled) return Error{ErrorKind::Cancelled, "download cancelled"};
+        return std::move(response).error();
+    }
+    if (response->status != 200 && response->status != 206) return MapError(*response, request.key);
+    if (result.bytesReceived != expected) {
+        return Error{ErrorKind::Network, "connection closed early: received " + std::to_string(result.bytesReceived) +
+                                             " of " + std::to_string(expected) + " bytes"};
+    }
+    return result;
+}
+
+Result<PutResult> S3Provider::Put(std::string_view, IUploadSource&) {
+    return NotYet("PutObject", 3);
+}
+
+Result<PutResult> S3Provider::MultipartUpload(std::string_view, IUploadSource&, uint64_t, const ProgressCallback&) {
+    return NotYet("Multipart upload", 4);
+}
+
+Status S3Provider::Delete(std::string_view) {
+    return NotYet("DeleteObject", 3);
+}
+
+Result<PutResult> S3Provider::Copy(std::string_view, std::string_view) {
+    return NotYet("CopyObject", 3);
+}
+
+}  // namespace bf::storage
