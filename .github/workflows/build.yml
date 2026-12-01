@@ -1,0 +1,42 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows x64 (MSVC)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true   # external/vcpkg, pinned to builtin-baseline
+
+      - uses: microsoft/setup-msbuild@v2
+
+      # Bootstraps the vcpkg submodule; Directory.Build.props uses it via external\vcpkg.
+      - uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: ${{ github.workspace }}/external/vcpkg
+
+      - name: Build
+        run: msbuild Bucketfold.sln /m /nologo /p:Configuration=Release /p:Platform=x64 /p:BfWarningsAsErrors=true
+
+      - name: Test
+        run: build\x64\Release\BucketfoldTests.exe --gtest_output=xml:build\test-results.xml
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: bucketfold-windows-x64
+          path: |
+            build/x64/Release/bucketfold.exe
+            build/x64/Release/bucketfold.pdb
+          if-no-files-found: error

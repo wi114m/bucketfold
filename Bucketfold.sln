@@ -1,0 +1,34 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.9.34723.18
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Bucketfold", "Bucketfold\Bucketfold.vcxproj", "{5DB24967-CF28-4705-8EED-AF6E8030D47F}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "BucketfoldTests", "Tests\BucketfoldTests.vcxproj", "{BB7F52EF-FBF1-4D97-86E0-1DB773E61D24}"
+	ProjectSection(ProjectDependencies) = postProject
+		{5DB24967-CF28-4705-8EED-AF6E8030D47F} = {5DB24967-CF28-4705-8EED-AF6E8030D47F}
+	EndProjectSection
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{5DB24967-CF28-4705-8EED-AF6E8030D47F}.Debug|x64.ActiveCfg = Debug|x64
+		{5DB24967-CF28-4705-8EED-AF6E8030D47F}.Debug|x64.Build.0 = Debug|x64
+		{5DB24967-CF28-4705-8EED-AF6E8030D47F}.Release|x64.ActiveCfg = Release|x64
+		{5DB24967-CF28-4705-8EED-AF6E8030D47F}.Release|x64.Build.0 = Release|x64
+		{BB7F52EF-FBF1-4D97-86E0-1DB773E61D24}.Debug|x64.ActiveCfg = Debug|x64
+		{BB7F52EF-FBF1-4D97-86E0-1DB773E61D24}.Debug|x64.Build.0 = Debug|x64
+		{BB7F52EF-FBF1-4D97-86E0-1DB773E61D24}.Release|x64.ActiveCfg = Release|x64
+		{BB7F52EF-FBF1-4D97-86E0-1DB773E61D24}.Release|x64.Build.0 = Release|x64
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {E567619A-57CF-4006-932A-4FA09685759B}
+	EndGlobalSection
+EndGlobal

@@ -1,0 +1,18 @@
+<!-- Imported automatically after each project's own content. -->
+<Project>
+  <Import Project="$(VcpkgRoot)\scripts\buildsystems\msbuild\vcpkg.targets"
+          Condition="Exists('$(VcpkgRoot)\scripts\buildsystems\msbuild\vcpkg.targets')" />
+
+  <!-- Fresh clone without submodules: say exactly what to do. -->
+  <Target Name="BfCheckVcpkg" BeforeTargets="PrepareForBuild"
+          Condition="!Exists('$(VcpkgRoot)\scripts\buildsystems\msbuild\vcpkg.targets')">
+    <Error Text="vcpkg submodule is missing. Run: git submodule update --init" />
+  </Target>
+
+  <!-- First build after clone: download vcpkg.exe (signed, from github.com/microsoft/vcpkg-tool). -->
+  <Target Name="BfBootstrapVcpkg" BeforeTargets="VcpkgCheckManifestRoot;VcpkgInstallManifestDependencies"
+          Condition="Exists('$(VcpkgRoot)\bootstrap-vcpkg.bat') and !Exists('$(VcpkgRoot)\vcpkg.exe')">
+    <Message Importance="High" Text="Bootstrapping vcpkg (one-time)..." />
+    <Exec Command="&quot;$(VcpkgRoot)\bootstrap-vcpkg.bat&quot; -disableMetrics" />
+  </Target>
+</Project>

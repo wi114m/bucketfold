@@ -1,0 +1,27 @@
+# Build output
+/build/
+/dist/
+x64/
+Debug/
+Release/
+
+# vcpkg (manifest mode)
+vcpkg_installed/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.aps
+*.VC.db
+*.VC.opendb
+ipch/
+
+# Other IDEs
+.vscode/
+.idea/
+
+# Local secrets and logs — never commit
+*.env
+.env*
+*.log

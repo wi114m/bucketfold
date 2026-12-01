@@ -1,0 +1,32 @@
+<!--
+  Imported automatically by MSBuild into every project below this folder, before the
+  project's own settings. Holds what must be decided early: output folders and vcpkg.
+-->
+<Project>
+  <PropertyGroup>
+    <BfRoot>$(MSBuildThisFileDirectory)</BfRoot>
+    <OutDir>$(BfRoot)build\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(BfRoot)build\obj\$(Platform)\$(Configuration)\$(MSBuildProjectName)\</IntDir>
+  </PropertyGroup>
+
+  <!--
+    vcpkg in manifest mode: dependencies come from vcpkg.json and are installed into
+    .\vcpkg_installed on the first build.
+
+    vcpkg itself is the git submodule external\vcpkg, pinned to the same commit as
+    "builtin-baseline" in vcpkg.json. vcpkg's scripts and its port recipes must come from the
+    same commit, which is why the copy bundled with Visual Studio is NOT used: its scripts are
+    old (e.g. "vcpkg_host_path_list: Operation REMOVE_DUPLICATES not recognized" with new
+    ports, and 404s on msys2 downloads with old ones).
+
+    Triplet x64-windows-static-md: static libraries, dynamic CRT, so there are no extra DLLs to ship.
+  -->
+  <PropertyGroup>
+    <VcpkgRoot>$(BfRoot)external\vcpkg</VcpkgRoot>
+    <VcpkgEnableManifest>true</VcpkgEnableManifest>
+    <VcpkgUseStatic>true</VcpkgUseStatic>
+    <VcpkgUseMD>true</VcpkgUseMD>
+  </PropertyGroup>
+  <Import Project="$(VcpkgRoot)\scripts\buildsystems\msbuild\vcpkg.props"
+          Condition="Exists('$(VcpkgRoot)\scripts\buildsystems\msbuild\vcpkg.props')" />
+</Project>

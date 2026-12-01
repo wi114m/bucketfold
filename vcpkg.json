@@ -1,0 +1,14 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "bucketfold",
+  "version": "0.0.1",
+  "description": "Mount any S3-compatible bucket as a native Windows Explorer folder (Cloud Files API).",
+  "license": "MIT",
+  "supports": "windows & x64",
+  "builtin-baseline": "ed403b337098c6dab8fbdf4dfdba9ec89612eb27",
+  "dependencies": [
+    "nlohmann-json",
+    "sqlite3",
+    "gtest"
+  ]
+}
