@@ -277,4 +277,5 @@ would be a new implementation of that interface.
 
 ## License
 
+© 2026 William Adler. All rights reserved.
 [MIT](LICENSE)
