@@ -207,8 +207,12 @@ struct CloudProvider::Impl {
     std::mutex renameMutex;
     std::map<std::wstring, PendingRename> pendingRenames;
 
-    Impl(std::wstring r, std::shared_ptr<IStorageProvider> s, size_t threads)
-        : root(std::move(r)), storage(std::move(s)), pool(threads) {}
+    ProviderOptions options;
+
+    Impl(std::wstring r, std::shared_ptr<IStorageProvider> s, ProviderOptions o)
+        : root(std::move(r)), storage(std::move(s)), pool(o.workerThreads), options(o) {}
+
+    NTSTATUS DeleteRemote(const std::wstring& relative, bool isDirectory);
 
     // Full path -> path relative to the sync root ("" for the root), nullopt if outside it.
     std::optional<std::wstring> Relative(const std::wstring& full) const {
@@ -460,6 +464,7 @@ void CloudProvider::Impl::FetchPlaceholders(const Request& r) {
     };
 
     for (const auto& d : dirs) {  // "photos/2024/" -> "2024"
+        if (prefix.empty() && d == sync::kTrashPrefix) continue;  // the bucket trash is not shown
         std::string_view segment = std::string_view(d).substr(prefix.size());
         if (!segment.empty() && segment.back() == '/') segment.remove_suffix(1);
         add(segment, d, {}, true, 0, {});
@@ -509,27 +514,39 @@ void CloudProvider::Impl::FetchPlaceholders(const Request& r) {
             (failed ? ", " + std::to_string(failed) + " failed" : ""));
 }
 
-// Deletes the remote counterpart of a local path. Returns the status to answer the platform with.
-NTSTATUS DeleteRemote(IStorageProvider& storage, const std::wstring& relative, bool isDirectory) {
+// Deletes (or moves to the bucket trash) the remote counterpart of a local path. Returns the
+// status to answer the platform with.
+NTSTATUS CloudProvider::Impl::DeleteRemote(const std::wstring& relative, bool isDirectory) {
     // The key comes from the path, not the identity: the path is what the user sees and deletes.
-    const std::string key = RelativePathToKey(relative);
+    const std::string key = RelativePathToKey(relative) + (isDirectory ? "/" : "");
     // A folder deleted in Explorer has its children deleted first (each with its own callback),
-    // so this mostly removes the "name/" marker. Objects added on the server meanwhile go too:
+    // so this mostly handles the "name/" marker. Objects added on the server meanwhile go too:
     // deleting a folder deletes it in the bucket.
-    Status st = isDirectory ? sync::DeletePrefix(storage, key + "/") : storage.Delete(key);
+    Status st;
+    std::string where;
+    if (options.trashRetentionDays > 0) {
+        auto trashed = sync::MoveToTrash(*storage, key, isDirectory, std::chrono::system_clock::now());
+        if (trashed) {
+            where = " -> " + *trashed;
+        } else {
+            st = std::move(trashed).error();
+        }
+    } else {
+        st = isDirectory ? sync::DeletePrefix(*storage, key) : storage->Delete(key);
+    }
     if (!st) {
         // Refuse the local delete so the folder does not silently diverge from the bucket.
         // (Stage 4 queues the remote delete instead, so deleting works offline.)
         LogError("delete " + key + " failed, keeping the local copy: " + st.error().ToString());
         return ToNtStatus(st.error());
     }
-    LogInfo("deleted " + key + (isDirectory ? "/ (folder)" : ""));
+    LogInfo("deleted " + key + where);
     return STATUS_SUCCESS;
 }
 
 void CloudProvider::Impl::Delete(const Request& r, bool isDirectory) {
     const auto relative = Relative(r.path);
-    AckDelete(r, !relative || relative->empty() ? STATUS_SUCCESS : DeleteRemote(*storage, *relative, isDirectory));
+    AckDelete(r, !relative || relative->empty() ? STATUS_SUCCESS : DeleteRemote(*relative, isDirectory));
 }
 
 void CloudProvider::Impl::Rename(const Request& r, bool isDirectory, bool sourceInScope, bool targetInScope,
@@ -539,7 +556,7 @@ void CloudProvider::Impl::Rename(const Request& r, bool isDirectory, bool source
 
     if (from && !from->empty() && !to) {
         // Moved out of the folder (including to the Recycle Bin): gone from the bucket's point of view.
-        AckRename(r, DeleteRemote(*storage, *from, isDirectory));
+        AckRename(r, DeleteRemote(*from, isDirectory));
         return;
     }
     if (!from || from->empty() || !to) {
@@ -660,8 +677,8 @@ void CloudProvider::Impl::FinishRename(PendingRename pending, std::wstring newFu
 }
 
 CloudProvider::CloudProvider(std::wstring syncRootPath, std::shared_ptr<storage::IStorageProvider> storage,
-                             size_t workerThreads)
-    : impl_(std::make_unique<Impl>(std::move(syncRootPath), std::move(storage), workerThreads)) {}
+                             ProviderOptions options)
+    : impl_(std::make_unique<Impl>(std::move(syncRootPath), std::move(storage), options)) {}
 
 CloudProvider::~CloudProvider() {
     Disconnect();
@@ -691,6 +708,18 @@ Status CloudProvider::Connect() {
         return e;
     }
     impl_->connected = true;
+    if (impl_->options.trashRetentionDays > 0) {
+        impl_->mutations.Post([impl = impl_.get()] {
+            auto purged = sync::PurgeTrash(*impl->storage, std::chrono::system_clock::now(),
+                                           impl->options.trashRetentionDays);
+            if (!purged) {
+                LogWarn("trash cleanup failed: " + purged.error().ToString());
+            } else if (purged->deleted) {
+                LogInfo("trash cleanup: removed " + std::to_string(purged->deleted) + " object(s) older than " +
+                        std::to_string(impl->options.trashRetentionDays) + " days");
+            }
+        });
+    }
     impl_->tracker = std::make_unique<LocalChangeTracker>(impl_->root, impl_->storage);
     return impl_->tracker->Start();
 }

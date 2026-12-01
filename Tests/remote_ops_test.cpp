@@ -52,6 +52,68 @@ TEST(RemoteOps, CopyPrefixRejectsBadInput) {
     EXPECT_FALSE(CopyPrefix(*s, "docs/", "docs/inner/"));  // into itself
 }
 
+namespace {
+using namespace std::chrono;
+const TimePoint kDec1 = sys_days{2026y / December / 1} + 11h + 49min + 33s;
+}  // namespace
+
+TEST(Trash, BatchFolderName) {
+    EXPECT_EQ(TrashBatchFolder(kDec1), "2026-12-01T114933Z/");
+}
+
+TEST(Trash, FileIsMovedNotDestroyed) {
+    auto s = Tree();
+    auto where = MoveToTrash(*s, "top.txt", false, kDec1);
+    ASSERT_TRUE(where) << where.error().ToString();
+    EXPECT_EQ(*where, ".bucketfold-trash/2026-12-01T114933Z/top.txt");
+    EXPECT_EQ(s->Head("top.txt").error().kind, ErrorKind::NotFound);
+    std::string content;
+    ASSERT_TRUE(s->GetRange({*where}, [&](std::string_view c) {
+        content += c;
+        return true;
+    }));
+    EXPECT_EQ(content, "top.txt");  // Tree() stores each key as its own content
+}
+
+TEST(Trash, FolderMovesEverythingUnderIt) {
+    auto s = Tree();
+    ASSERT_TRUE(MoveToTrash(*s, "docs/", true, kDec1));
+    EXPECT_EQ(*ListAllKeys(*s, ".bucketfold-trash/"),
+              (std::vector<std::string>{".bucketfold-trash/2026-12-01T114933Z/docs/",
+                                        ".bucketfold-trash/2026-12-01T114933Z/docs/a.txt",
+                                        ".bucketfold-trash/2026-12-01T114933Z/docs/sub/b.txt"}));
+    EXPECT_TRUE(ListAllKeys(*s, "docs/")->empty());
+    EXPECT_EQ(ListAllKeys(*s, "docs2/")->size(), 1u);
+}
+
+TEST(Trash, DeletingTheSameNameTwiceKeepsBoth) {
+    auto s = Tree();
+    ASSERT_TRUE(MoveToTrash(*s, "top.txt", false, kDec1));
+    s->Add("top.txt", "second version");
+    ASSERT_TRUE(MoveToTrash(*s, "top.txt", false, kDec1 + 5s));
+    EXPECT_EQ(ListAllKeys(*s, ".bucketfold-trash/")->size(), 2u);
+}
+
+TEST(Trash, MissingObjectIsNotAnError) {
+    auto s = Tree();
+    EXPECT_TRUE(MoveToTrash(*s, "never-existed.txt", false, kDec1));
+    EXPECT_FALSE(MoveToTrash(*s, ".bucketfold-trash/x", false, kDec1));  // never trash the trash
+}
+
+TEST(Trash, PurgeRemovesOnlyExpiredBatches) {
+    auto s = std::make_shared<MemoryStorageProvider>();
+    s->Add(".bucketfold-trash/2026-10-01T080000Z/old.txt", "old");
+    s->Add(".bucketfold-trash/2026-11-20T080000Z/recent.txt", "recent");
+    s->Add(".bucketfold-trash/not-a-date/odd.txt", "odd");
+    s->Add("live.txt", "live");
+    auto purged = PurgeTrash(*s, kDec1, 30);
+    ASSERT_TRUE(purged) << purged.error().ToString();
+    EXPECT_EQ(purged->deleted, 1u);
+    EXPECT_EQ(purged->kept, 2u);
+    EXPECT_EQ(Keys(*s), (std::vector<std::string>{".bucketfold-trash/2026-11-20T080000Z/recent.txt",
+                                                  ".bucketfold-trash/not-a-date/odd.txt", "live.txt"}));
+}
+
 TEST(Paths, RelativePathToKey) {
     EXPECT_EQ(cfapi::RelativePathToKey(L"a.txt"), "a.txt");
     EXPECT_EQ(cfapi::RelativePathToKey(L"Docs\\2024\\Звіт.pdf"), "Docs/2024/\xD0\x97\xD0\xB2\xD1\x96\xD1\x82.pdf");

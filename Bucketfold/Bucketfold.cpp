@@ -55,6 +55,7 @@ void PrintUsage() {
         "  BF_ACCESS_KEY   access key ID\n"
         "  BF_SECRET_KEY   secret access key\n"
         "  BF_PATH_STYLE   1 = path-style (default), 0 = virtual-hosted\n"
+        "  BF_TRASH_DAYS   days deleted files stay in the bucket's .bucketfold-trash/ (default 30, 0 = off)\n"
         "  BF_LOG          debug | info (default) | warn | error");
 }
 
@@ -102,6 +103,10 @@ std::shared_ptr<MemoryStorageProvider> MakeDemoStorage() {
     s->Add("Unicode/Привіт, світ.txt", "UTF-8 keys work: Привіт, світ! 你好 🌍\r\n");
     s->Add("Unicode/bad:name.txt", "Not a valid Windows name, so it is skipped (see the log).");
     s->Add("Unicode/CON.txt", "Reserved device name, skipped as well.");
+    // Deleted files go to a hidden trash folder in the bucket; this one is long expired and is
+    // purged when the demo mounts.
+    s->Add(".bucketfold-trash/2020-01-01T000000Z/very-old-deleted-file.txt", "deleted in 2020");
+    s->Add(".bucketfold-trash/2099-01-01T000000Z/kept.txt", "a trash entry that is not expired");
     for (int i = 1; i <= 1500; ++i) {  // more than one ListObjectsV2 page (1000)
         char name[64];
         std::snprintf(name, sizeof name, "Many/file-%04d.txt", i);
@@ -206,7 +211,13 @@ int CmdMount(bool demo) {
         LogInfo("registered sync root " + WideToUtf8(t.id));
     }
 
-    cfapi::CloudProvider provider(t.path, storage);
+    cfapi::ProviderOptions options;
+    try {
+        options.trashRetentionDays = std::stoi(Env(L"BF_TRASH_DAYS", "30"));
+    } catch (const std::exception&) {
+        return Fail(Error{ErrorKind::InvalidArgument, "BF_TRASH_DAYS must be a number of days (0 = no trash)"});
+    }
+    cfapi::CloudProvider provider(t.path, storage, options);
     if (auto st = provider.Connect(); !st) return Fail(st.error());
 
     std::printf("\nMounted: %s\nOpen it in Explorer (it is also in the navigation pane). Press Ctrl+C to stop.\n\n",

@@ -51,4 +51,62 @@ Status DeletePrefix(storage::IStorageProvider& storage, const std::string& prefi
     return DeleteKeys(storage, *keys);
 }
 
+std::string TrashBatchFolder(TimePoint now) {
+    // FormatAmzDate gives "20261201T114933Z"; make it readable: "2026-12-01T114933Z/".
+    const std::string s = FormatAmzDate(now);
+    return s.substr(0, 4) + "-" + s.substr(4, 2) + "-" + s.substr(6, 2) + s.substr(8) + "/";
+}
+
+Result<std::string> MoveToTrash(storage::IStorageProvider& storage, const std::string& keyOrPrefix, bool folder,
+                                TimePoint now) {
+    if (keyOrPrefix.empty() || keyOrPrefix.starts_with(kTrashPrefix)) {
+        return Error{ErrorKind::InvalidArgument, "cannot move '" + keyOrPrefix + "' to the trash"};
+    }
+    const std::string destination = std::string(kTrashPrefix) + TrashBatchFolder(now) + keyOrPrefix;
+    if (!folder) {
+        // Copy first, delete only after the copy exists: a failure never loses the object.
+        auto copied = storage.Copy(keyOrPrefix, destination);
+        if (!copied) {
+            if (copied.error().kind == ErrorKind::NotFound) return destination;  // already gone
+            return std::move(copied).error();
+        }
+        if (auto st = storage.Delete(keyOrPrefix); !st) return std::move(st).error();
+        return destination;
+    }
+    auto copied = CopyPrefix(storage, keyOrPrefix, destination);
+    if (!copied) return std::move(copied).error();
+    if (auto st = DeleteKeys(storage, copied->sourceKeys); !st) return std::move(st).error();
+    return destination;
+}
+
+namespace {
+
+// "2026-12-01T114933Z" -> that day (time of day is irrelevant for a retention in days).
+std::optional<TimePoint> ParseBatchDay(std::string_view batch) {
+    if (batch.size() < 10) return std::nullopt;
+    return ParseIso8601(std::string(batch.substr(0, 10)) + "T00:00:00Z");
+}
+
+}  // namespace
+
+Result<PurgeResult> PurgeTrash(storage::IStorageProvider& storage, TimePoint now, int retentionDays) {
+    auto keys = ListAllKeys(storage, std::string(kTrashPrefix));
+    if (!keys) return std::move(keys).error();
+    const TimePoint cutoff = now - std::chrono::days(retentionDays);
+    PurgeResult result;
+    std::vector<std::string> expired;
+    for (auto& key : *keys) {
+        const std::string_view rest = std::string_view(key).substr(kTrashPrefix.size());
+        const auto day = ParseBatchDay(rest.substr(0, rest.find('/')));
+        if (day && *day < cutoff) {
+            expired.push_back(std::move(key));
+        } else {
+            ++result.kept;
+        }
+    }
+    if (auto st = DeleteKeys(storage, expired); !st) return std::move(st).error();
+    result.deleted = expired.size();
+    return result;
+}
+
 }  // namespace bf::sync

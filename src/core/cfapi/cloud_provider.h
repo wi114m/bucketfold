@@ -20,10 +20,17 @@
 
 namespace bf::cfapi {
 
+struct ProviderOptions {
+    size_t workerThreads = 4;
+    // Deleted files are moved to the bucket's ".bucketfold-trash/" and purged after this many
+    // days (on connect). 0 = no trash: deletes are permanent.
+    int trashRetentionDays = 30;
+};
+
 class CloudProvider {
 public:
     CloudProvider(std::wstring syncRootPath, std::shared_ptr<storage::IStorageProvider> storage,
-                  size_t workerThreads = 4);
+                  ProviderOptions options = {});
     ~CloudProvider();  // disconnects
     CloudProvider(const CloudProvider&) = delete;
     CloudProvider& operator=(const CloudProvider&) = delete;

@@ -11,9 +11,19 @@ no WinFsp and no AWS SDK.
 > deletes and renames are mirrored to the bucket. Not yet: conflict handling, offline queue,
 > multipart uploads (files are sent with a single PUT), picking up changes made on the server.
 >
-> **Deleting is permanent.** A file deleted in the folder is deleted in the bucket. Files that were
-> never downloaded cannot go to the Windows Recycle Bin. Enable versioning on the bucket if you
-> want to be able to restore them.
+## Deleted files: the bucket trash
+
+Files that were never downloaded cannot go to the Windows Recycle Bin, so Bucketfold keeps its
+own trash in the bucket. Deleting a file or folder moves it to
+
+```
+.bucketfold-trash/<UTC time of the delete>/<original path>
+```
+
+(hidden in Explorer). Entries older than 30 days are purged when the folder is mounted.
+`BF_TRASH_DAYS` changes the period; `BF_TRASH_DAYS=0` turns the trash off and deletes immediately.
+To restore a file, copy it back out of `.bucketfold-trash/` with any S3 tool. Trashed objects
+still count towards your storage until they are purged.
 
 ## Try it without a bucket
 

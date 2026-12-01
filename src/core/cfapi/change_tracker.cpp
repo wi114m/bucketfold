@@ -186,6 +186,14 @@ void LocalChangeTracker::Impl::ScanDirectory(const std::wstring& relativeDir) {
 }
 
 void LocalChangeTracker::Impl::Process(const std::wstring& relative) {
+    // A local ".bucketfold-trash" in the root would map onto the bucket trash: never upload it.
+    constexpr std::wstring_view kTrash = L".bucketfold-trash";
+    if (relative.size() >= kTrash.size() &&
+        CompareStringOrdinal(relative.c_str(), static_cast<int>(kTrash.size()), kTrash.data(),
+                             static_cast<int>(kTrash.size()), TRUE) == CSTR_EQUAL &&
+        (relative.size() == kTrash.size() || relative[kTrash.size()] == L'\\')) {
+        return;
+    }
     const auto st = GetPathState(Full(relative));
     if (!st) return;  // gone (deleted, or a temporary name that was renamed again)
     if (IsIgnoredName(FileName(relative)) || (st->attributes & FILE_ATTRIBUTE_TEMPORARY)) return;
