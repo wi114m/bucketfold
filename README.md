@@ -1,164 +1,279 @@
 # Bucketfold
 
-Mount any S3-compatible bucket (Backblaze B2, Cloudflare R2, MinIO, Wasabi, AWS S3) as a native
-folder in Windows Explorer, the way OneDrive works: real placeholders, files on demand, sync status
-icons and an entry in the navigation pane.
+**Any S3-compatible bucket as a native folder in Windows Explorer**, the way OneDrive works: files
+appear instantly as placeholders, download when you open them, upload when you save them, and
+show their sync state right in Explorer. Works with **Backblaze B2, Cloudflare R2, MinIO, Wasabi,
+AWS S3** and anything else that speaks the S3 API.
 
-Built directly on the Windows **Cloud Files API** (`cfapi`) and **WinHTTP**, with no kernel driver,
-no WinFsp and no AWS SDK.
+Built directly on the Windows **Cloud Files API** (the same platform feature OneDrive uses) and
+**WinHTTP**: no kernel driver, no WinFsp, no AWS SDK. Two small self-contained executables.
 
-> **Status:** early development (stage 6). Tray app with settings; several buckets at once, each
-> its own folder; keys in Windows Credential Manager; two-way sync through a persistent queue
-> that works offline; conflicts never overwrite anything; "Always keep on this device" and
-> "Free up space". Not yet: an installer, and noticing changes made on the server to folders
-> that are already open (a changed file is refreshed when it is opened).
+<p align="center">
+  <img src="docs/images/settings.png" alt="Bucketfold settings: one profile per bucket" width="440">
+  <img src="docs/images/add-bucket.png" alt="Adding a Backblaze B2 bucket" width="380">
+</p>
 
-## The tray app
+> **Status: 0.1.0, early.** It works end to end and is covered by unit and integration tests, but
+> it is young software: keep a backup of anything important (bucket versioning is a good idea).
 
-`BucketfoldTray.exe` runs in the background and keeps every profile's folder working. Its
-notification-area icon shows the state (up to date, syncing, paused, a problem); the menu opens
-a folder, syncs now, pauses syncing (files still open; changes wait), opens the log and the
-**Settings** window: add, edit and remove buckets (with a connection test), and "Start
-Bucketfold when I sign in to Windows". Starting it again while it runs opens its settings.
+## Features
 
-In Explorer, right-click a file or folder:
-- **Always keep on this device** downloads it now and keeps it local (a folder: everything in it,
-  including subfolders never opened, and files added later).
-- **Free up space** removes the local copy; it stays in the bucket and downloads again on open.
-  A file with changes not yet uploaded is freed after the upload.
+- **Files on demand.** Folders are listed lazily (only what you open), files download on first
+  open with a progress bar in Explorer, and stay available offline afterwards.
+- **Two-way sync.** New and edited files upload automatically (multipart for files over 8 MB);
+  renames and deletes are mirrored to the bucket.
+- **Explorer integration.** A folder per bucket in the navigation pane with its own icon, status
+  icons (cloud, downloaded, syncing), **Always keep on this device** and **Free up space**.
+- **Conflict-safe.** If a file changed in the bucket while you edited it, nothing is overwritten:
+  your version is kept next to it as `name (conflict YYYY-MM-DD).ext`.
+- **Offline-tolerant.** Changes are queued (in SQLite) and sent when the connection returns, even
+  after a restart. Retries back off exponentially and restart immediately on a network change.
+- **Bucket trash.** Deleted files go to a hidden `.bucketfold-trash/` folder in the bucket for 30
+  days (configurable) instead of being destroyed.
+- **Several buckets at once**, each with its own folder, account and settings.
+- **Keys only in Windows Credential Manager**, never in files, logs or command lines.
+- **Tray app** with sync state, pause, "sync now" and a settings window.
 
-## Setting up from the command line
+## How it compares
 
-The tray's Settings window does the same as these commands.
+|                          | Bucketfold | rclone mount | Mountain Duck |
+|--------------------------|------------|--------------|---------------|
+| How files appear         | Native Explorer cloud folder (Cloud Files API), like OneDrive | A drive or folder served through WinFsp (FUSE for Windows) | Mounted storage with online/offline options (see its docs) |
+| Needs a separate file-system driver | No (the Cloud Files API is part of Windows 10 1809+) | Yes, WinFsp | See its docs |
+| Explorer cloud states, "Free up space", "Always keep on this device" | Yes, native | No | See its docs |
+| Backends                 | S3-compatible only | 70+ (S3, Google Drive, SFTP, ...) | Many protocols (S3, SFTP, WebDAV, ...) |
+| License / price          | MIT, free  | MIT, free    | Commercial |
 
-Each bucket is a **profile**: one folder in Explorer (`%USERPROFILE%\Bucketfold - <name>`, also
-in the navigation pane).
+In short: **rclone** is the Swiss army knife (many backends, scripting, a mount that behaves like a
+drive, with caching controlled by `--vfs-cache-mode`); **Mountain Duck** is a commercial client
+from the makers of Cyberduck for many protocols. **Bucketfold** does one thing: it makes an S3
+bucket behave like OneDrive does in Explorer, with no extra driver and no cost. (Only what we
+could verify is listed for the other tools; check their documentation for details.)
+
+## Install
+
+1. Download `Bucketfold-<version>-win-x64.zip` from the [Releases](../../releases) page and unpack it.
+2. Right-click `install.ps1` → **Run with PowerShell** (or run
+   `powershell -ExecutionPolicy Bypass -File install.ps1`). Options: `-Autostart` (start at
+   sign-in), `-AddToPath` (use `bucketfold` from any terminal).
+
+The installer is per-user (no administrator rights): it copies the program to
+`%LOCALAPPDATA%\Programs\Bucketfold`, adds a Start menu shortcut and an entry in
+**Settings → Apps**, and starts Bucketfold. Look for the icon next to the clock, right-click →
+**Settings...** → **Add...**.
+
+Requirements: Windows 10 version 1809 or later, or Windows 11, on an NTFS drive.
+
+**Uninstall** from Settings → Apps → Bucketfold. It removes the folder registrations from
+Explorer and asks whether to also delete the stored keys and settings. Nothing in your buckets is
+deleted; your local folders stay (files in them that were never downloaded cannot be opened
+without Bucketfold).
+
+## Connecting a bucket
+
+In the tray app: **Settings → Add...**, fill in the fields, **Test connection**, **Save**. The
+folder appears at `%USERPROFILE%\Bucketfold - <name>` and in Explorer's navigation pane.
+
+Or from a terminal (the secret key is asked for and not echoed):
 
 ```bat
-bucketfold profile add "Photos" --endpoint https://s3.eu-central-003.backblazeb2.com ^
-    --region eu-central-003 --bucket my-photos
-bucketfold profile list
-bucketfold run
+bucketfold profile add "Photos" --endpoint https://s3.eu-central-003.backblazeb2.com --region eu-central-003 --bucket my-photos
 ```
 
-`profile add` asks for the access key ID and the secret key (the secret is not echoed), tests
-them against the bucket and stores them in **Windows Credential Manager** as
-`Bucketfold/<profile id>` (Control Panel → Credential Manager → Windows Credentials). Keys are
-never written to the config file, never taken from the command line, and never logged.
-`bucketfold profile keys <name>` replaces them; `bucketfold profile remove <name>` unregisters the
-folder and deletes its keys (nothing is deleted from the bucket, and the local folder is left).
+### Backblaze B2
 
-Options: `--region` (default `us-east-1`; Cloudflare R2: `auto`), `--path-style 0|1` (default 1),
-`--trash-days N` (default 30, 0 = permanent deletes), `--folder <path>`, `--no-check`.
-`--endpoint demo://` creates a profile backed by built-in sample files, no keys needed.
+1. B2 web console → **Application Keys** → **Add a New Application Key**, limited to your bucket,
+   with read and write access.
+2. **Endpoint**: the bucket's *Endpoint* shown on the Buckets page, with `https://`, for example
+   `https://s3.eu-central-003.backblazeb2.com`.
+3. **Region**: the middle part of the endpoint, here `eu-central-003`.
+4. **Access key ID** = *keyID*, **Secret access key** = *applicationKey* (shown only once).
+5. Path-style: on (default).
 
-`bucketfold run` keeps all profiles available until you press Ctrl+C. Profiles are independent:
-one with wrong keys or an unreachable server does not affect the others.
+### Cloudflare R2
 
-Files: settings in `%APPDATA%\Bucketfold\config.json` (or the file named by `BF_CONFIG`); logs and
-sync state (per profile) in `%LOCALAPPDATA%\Bucketfold\`. Run either the tray app or
-`bucketfold run`, not both: a folder can be served by one process at a time.
+1. Cloudflare dashboard → **R2** → **Manage R2 API Tokens** → **Create API token** with
+   *Object Read & Write* for your bucket.
+2. **Endpoint**: `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` (shown on the token page; use the
+   jurisdiction-specific one if your bucket has one, e.g. `.eu.r2.cloudflarestorage.com`).
+3. **Region**: `auto`.
+4. **Access key ID** / **Secret access key**: the token's S3 credentials.
+5. Path-style: on (default).
+
+### MinIO (self-hosted)
+
+1. **Endpoint**: your server, e.g. `http://localhost:9000` or `https://minio.example.com`. Use the
+   API port (9000 by default), not the web console port.
+2. **Region**: `us-east-1` unless you configured another one.
+3. Keys: an access key created in the MinIO console (or the root user for testing).
+4. Path-style: **on** (MinIO needs it unless it is set up for virtual-host buckets).
+
+For a quick local MinIO with Docker Desktop: `docker compose -f scripts\docker-compose.minio.yml up -d`
+(see the notes in that file: MinIO stopped publishing community images to Docker Hub in 2025).
+
+### AWS S3
+
+1. IAM → create a user (or role) with this policy, replacing `my-bucket`:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       { "Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::my-bucket" },
+       { "Effect": "Allow",
+         "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"],
+         "Resource": "arn:aws:s3:::my-bucket/*" }
+     ]
+   }
+   ```
+2. **Endpoint**: `https://s3.<region>.amazonaws.com`, e.g. `https://s3.eu-west-1.amazonaws.com`.
+3. **Region**: the bucket's region, e.g. `eu-west-1`.
+4. Path-style: **off** (AWS prefers virtual-hosted addressing). Exception: bucket names that contain
+   dots need path-style, because `my.bucket.s3.amazonaws.com` does not match AWS's TLS certificate.
+
+### Wasabi
+
+**Endpoint** `https://s3.<region>.wasabisys.com` (e.g. `https://s3.eu-central-1.wasabisys.com`),
+**Region** the same `<region>`, an access key from the Wasabi console, path-style on.
+
+### Recommended bucket settings
+
+- A lifecycle rule **"abort incomplete multipart uploads after 1 day"**: Bucketfold aborts failed
+  uploads itself, but not if the PC loses power mid-upload, and leftover parts are billed.
+- **Versioning**, if your provider offers it, as a second safety net besides the Bucketfold trash.
+
+## Using it
+
+- **Open a file**: it downloads (a progress bar shows for large files) and stays local.
+- **Always keep on this device** (right-click): downloads now and keeps it. On a folder:
+  everything in it, including subfolders you never opened, and files added later.
+- **Free up space** (right-click): removes the local copy; it stays in the bucket and downloads
+  again when opened. A file with changes not yet uploaded is freed after the upload.
+- **Tray icon**: up to date / syncing / paused / a problem (hover for details). The menu opens
+  folders, syncs now, pauses syncing (changes wait; opening files still works), opens the log
+  and the settings.
 
 ## How sync works
 
-- Every remote action (upload, delete, rename, new folder) is written to a queue in
-  `%LOCALAPPDATA%\Bucketfold\state\<name>.db` and run in order. Local operations never wait for
-  the network: offline you can keep deleting, renaming and saving; changes are sent when the
-  connection returns (retries back off from 1 s to 5 min and restart at once on a network
-  change). The queue survives closing the app.
-- **Conflicts.** Before uploading an edited file Bucketfold checks whether the server copy
-  changed since the version you started from (ETag, or LastModified). If it did, the server copy
-  is not overwritten: your version is saved next to it as `name (conflict YYYY-MM-DD).ext` and
-  the original name shows the server version again. Identical content (same MD5) is not a conflict.
-- Files over 8 MB are uploaded in 8 MB parts; a failed upload is aborted so no orphaned parts
-  remain. (Add a lifecycle rule "abort incomplete multipart uploads" to the bucket anyway, in
-  case the app is killed mid-upload.)
-- Log: `%LOCALAPPDATA%\Bucketfold\logs\bucketfold.log` (rotated at 5 MB). `BF_LOG=debug` for detail.
+- Every remote action (upload, delete, rename, new folder) goes into a queue in
+  `%LOCALAPPDATA%\Bucketfold\state\<profile>.db` and runs in order. Local operations never wait
+  for the network: offline you can keep saving, deleting and renaming; the changes are sent when
+  the connection returns. The queue survives closing the app.
+- **Conflicts.** Before uploading an edited file Bucketfold checks whether the bucket copy changed
+  since the version you started from (ETag, or LastModified). If it did, the bucket copy is not
+  overwritten: your version is saved next to it as `name (conflict YYYY-MM-DD).ext` and the
+  original name shows the bucket version again. Identical content (same MD5) is not a conflict.
+- **Folders.** S3 has no folders; an empty folder is kept as a zero-byte `name/` object. Renaming
+  a folder copies every object in it on the server and deletes the originals.
+- **Names.** Objects whose names Windows cannot represent (`a:b`, `CON`, trailing dots, names that
+  differ only in letter case) are skipped and logged, never renamed.
+- **Trash.** Deleting moves objects to `.bucketfold-trash/<UTC time>/<original path>` (hidden in
+  Explorer); entries older than the profile's trash period (default 30 days) are purged when the
+  folder starts. To restore, copy the object back out with any S3 tool.
 
-## Deleted files: the bucket trash
+Files: settings in `%APPDATA%\Bucketfold\config.json` (no secrets); logs
+(`logs\bucketfold.log`) and sync state in `%LOCALAPPDATA%\Bucketfold\`; keys in Credential
+Manager as `Bucketfold/<profile id>`.
 
-Files that were never downloaded cannot go to the Windows Recycle Bin, so Bucketfold keeps its
-own trash in the bucket. Deleting a file or folder moves it to
+## Known limitations
 
-```
-.bucketfold-trash/<UTC time of the delete>/<original path>
-```
+- **Changes made in the bucket by other devices are not picked up in folders that are already
+  open** (new and deleted files appear after the folder is listed again; a changed file is
+  refreshed when it is opened). Periodic re-listing is planned.
+- Renaming or moving is a server-side copy per object (S3 has no rename), so renaming a folder with
+  many objects takes a while. Renaming a single file over 5 GB fails: CopyObject is limited to
+  5 GB and multipart copy is not implemented yet.
+- One process serves the folders at a time: run either the tray app or `bucketfold run`.
+- No encryption on top of what the server provides; use a provider with server-side encryption
+  or a bucket you trust.
 
-(hidden in Explorer). Entries older than 30 days are purged when the folder is mounted.
-The profile option `--trash-days` changes the period; `--trash-days 0` turns the trash off and
-deletes immediately.
-To restore a file, copy it back out of `.bucketfold-trash/` with any S3 tool. Trashed objects
-still count towards your storage until they are purged.
+## Command line
 
-## Try it without a bucket
+`bucketfold.exe` does everything the tray app does, plus diagnostics:
 
 ```bat
-bucketfold mount --demo
+bucketfold profile add <name> --endpoint <url> --bucket <bucket> [--region r] [--path-style 0|1] [--trash-days n] [--folder path]
+bucketfold profile list | keys <name> | remove <name>
+bucketfold run                                 & rem serve all profiles until Ctrl+C
+bucketfold ls   [--profile <name>] [-r] [prefix]
+bucketfold head [--profile <name>] <key>
+bucketfold get  [--profile <name>] <key> <file> [offset [length]]
+bucketfold mount --demo                        & rem try it without a bucket (in-memory sample files)
+bucketfold uninstall [--purge]
 ```
 
-This registers `%USERPROFILE%\Bucketfold - Demo` (also shown in Explorer's navigation pane) backed by
-sample files held in memory: nested folders, 1,500 files in one folder, Unicode names, and a
-32 MB file served at 8 MB/s so you can watch the download progress. Keep the window open while
-using the folder; press Ctrl+C to stop. `bucketfold unmount --demo` removes the registration.
-The demo "bucket" contents are written to `%TEMP%\bucketfold-demo-store.txt` after every change,
-so you can see what your edits, renames and deletes did on the "server".
+`BF_LOG=debug` gives a detailed log; `BF_CONFIG=<file>` uses another settings file.
 
-Demo test controls in `%TEMP%\bucketfold-demo\`:
-- create a file named `offline` to cut the "network" (delete it to reconnect);
-- write an object key (e.g. `Documents/notes.md`) into `edit.txt` to change that file on the
-  "server", then edit it locally too to see a conflict.
+### Demo mode
+
+`bucketfold mount --demo` serves `%USERPROFILE%\Bucketfold - Demo` from sample files in memory
+(nested folders, 1,500 files in one folder, Unicode names, a 32 MB file served at 8 MB/s), writes
+the "bucket" contents to `%TEMP%\bucketfold-demo-store.txt` after every change, and offers test
+controls in `%TEMP%\bucketfold-demo\`: create a file named `offline` to cut the "network", or
+write an object key (e.g. `Documents/notes.md`) into `edit.txt` to change it "on the server".
 
 ## Building
 
-Requirements: Windows 10 1809+ or Windows 11, Git, and Visual Studio 2022 with the
-**Desktop development with C++** workload.
-
-1. Clone with submodules (vcpkg lives in `external/vcpkg`):
-   `git clone --recursive <repo-url>`
-   (already cloned? run `git submodule update --init`)
-2. Open `Bucketfold.sln`, pick `Debug | x64` and press **F5**.
-
-The first build bootstraps vcpkg and compiles the dependencies (nlohmann/json, SQLite, GoogleTest),
-which takes a few minutes. Later builds are fast. Unit tests are in the `BucketfoldTests`
-project: right-click it → *Set as Startup Project* → **F5**, or use *Test Explorer*.
-
-Command line (Developer Command Prompt):
+Requirements: Windows 10 1809+ or 11, Git, Visual Studio 2022 with **Desktop development with C++**.
 
 ```bat
-msbuild Bucketfold.sln /m /p:Configuration=Debug /p:Platform=x64
-build\x64\Debug\BucketfoldTests.exe
+git clone --recursive <repository URL>
 ```
 
-## Looking at a bucket directly
+Open `Bucketfold.sln`, pick `Debug | x64`, press **F5**. The first build bootstraps vcpkg (the
+`external/vcpkg` submodule) and compiles the dependencies (nlohmann/json, SQLite, GoogleTest),
+which takes a few minutes. From a Developer Command Prompt:
 
 ```bat
-bucketfold ls --profile Photos              & rem one folder level
-bucketfold ls --profile Photos -r 2024/     & rem recursive
-bucketfold head --profile Photos 2024/a.jpg
-bucketfold get --profile Photos 2024/a.jpg a.jpg 0 1024
+msbuild Bucketfold.sln /m /p:Configuration=Release /p:Platform=x64
+build\x64\Release\BucketfoldTests.exe
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1     & rem -> dist\Bucketfold-<version>-win-x64.zip
 ```
 
-With a single profile `--profile` can be left out.
+Executables are linked with the static C runtime, so they need no Visual C++ Redistributable.
+
+### Tests
+
+- **Unit tests** (`Tests/`, GoogleTest): SigV4 against AWS's published examples, XML parsing,
+  conflict rules, the queue and state database, configuration, Credential Manager, the S3 client
+  against a fake transport.
+- **Integration tests** (`Tests/integration_test.cpp`) against a real S3 server over HTTP, skipped
+  unless `BF_IT_ENDPOINT` is set:
+
+  ```powershell
+  scripts\integration-tests.ps1                 # moto in a local Python venv (also what CI uses)
+  scripts\integration-tests.ps1 -Server minio   # MinIO with Docker Desktop
+  scripts\integration-tests.ps1 -Server external -Endpoint https://... -AccessKey ... -SecretKey ...
+  ```
+
+  CI uses [moto](https://github.com/getmoto/moto) because GitHub's Windows runners cannot run
+  Linux containers (and MinIO no longer publishes images to Docker Hub). moto does not verify
+  request signatures; that test is skipped there and covered by the SigV4 unit tests and MinIO.
+
+GitHub Actions builds and runs both on every push (`.github/workflows/build.yml`); pushing a tag
+`v<version>` builds, tests and publishes a release (`.github/workflows/release.yml`).
 
 ## Repository layout
 
-| Path                | Purpose                                                        |
-|---------------------|----------------------------------------------------------------|
-| `Bucketfold/`       | `bucketfold.exe`, the command-line tool                        |
-| `Tray/`             | `BucketfoldTray.exe`, the background app (tray icon, settings) |
-| `Tests/`            | Unit tests (GoogleTest)                                        |
-| `src/`              | `BucketfoldCore` static library: all logic, grouped by module  |
-| `src/common/`       | Result/Error, UTF-8 strings, date/time                         |
-| `src/storage/`      | `IStorageProvider`, S3 client (WinHTTP, SigV4 via BCrypt, XmlLite), in-memory provider |
-| `src/core/cfapi/`   | Sync root registration, placeholders, hydration, change tracking (Cloud Files API) |
-| `src/sync/`         | State DB + operation queue (SQLite), retries, conflict rules, folder move/delete, trash |
-| `src/config/`       | Profiles (JSON config) and access keys (Windows Credential Manager) |
-| `src/core/`         | `MountManager`: one sync root per profile                       |
-| `tools/`            | Helper scripts (generates the app and tray icons)              |
-| `props/Common.props`| C++ settings shared by all projects (C++20, warnings, defines)  |
-| `Directory.Build.*` | Output folders and vcpkg integration                           |
-| `vcpkg.json`        | Dependency manifest                                            |
-| `external/vcpkg`    | vcpkg (git submodule, pinned to the manifest baseline)         |
+| Path                | Purpose |
+|---------------------|---------|
+| `Tray/`             | `BucketfoldTray.exe`: tray icon, settings window |
+| `Bucketfold/`       | `bucketfold.exe`: command-line tool |
+| `src/storage/`      | `IStorageProvider`; S3 client (WinHTTP, SigV4 via BCrypt, XmlLite); in-memory provider |
+| `src/core/cfapi/`   | Cloud Files API: sync root registration, placeholders, hydration, change tracking, pinning |
+| `src/sync/`         | Operation queue and state DB (SQLite), retries, conflict rules, folder moves, trash |
+| `src/config/`       | Profiles (JSON) and keys (Credential Manager) |
+| `src/core/`         | `MountManager` (one sync root per profile), storage factory |
+| `src/common/`       | Result/Error, strings, time, logging |
+| `Tests/`            | Unit and integration tests |
+| `scripts/`          | Integration test runner, packaging, installer, uninstaller, MinIO compose file |
+| `tools/`            | Icon generator |
+| `external/vcpkg`    | vcpkg (git submodule, pinned to the manifest baseline) |
+
+The Cloud Files layer only talks to `IStorageProvider`, so another backend (WebDAV, SFTP, ...)
+would be a new implementation of that interface.
+
+<p align="center"><img src="docs/images/tray-states.png" alt="Tray icon states: up to date, syncing, paused, problem" width="288"></p>
 
 ## License
 

@@ -1,0 +1,53 @@
+name: release
+
+# Push a tag like v0.1.0 to build, test and publish a GitHub release with the zip attached.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write  # create the release
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Tag matches the version in the code
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart('v')
+          $code = [regex]::Match((Get-Content src/common/version.h -Raw), 'kVersion = "([^"]+)"').Groups[1].Value
+          if ($tag -ne $code) { throw "tag v$tag does not match kVersion $code in src/common/version.h" }
+
+      - uses: microsoft/setup-msbuild@v2
+      - uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: ${{ github.workspace }}/external/vcpkg
+
+      - name: Build
+        run: msbuild Bucketfold.sln /m /nologo /p:Configuration=Release /p:Platform=x64 /p:BfWarningsAsErrors=true
+
+      - name: Unit tests
+        run: build\x64\Release\BucketfoldTests.exe
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Integration tests (moto)
+        shell: pwsh
+        run: ./scripts/integration-tests.ps1 -Server moto -Configuration Release
+
+      - name: Package
+        shell: pwsh
+        run: ./scripts/package.ps1
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/*.zip.sha256
+          generate_release_notes: true

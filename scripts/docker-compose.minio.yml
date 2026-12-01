@@ -1,0 +1,24 @@
+# Local MinIO for integration tests and manual testing (Docker Desktop, Linux containers).
+#   scripts\integration-tests.ps1 -Server minio
+# or, for trying Bucketfold against it:
+#   docker compose -f scripts\docker-compose.minio.yml up -d
+#   bucketfold profile add MinIO --endpoint http://localhost:9000 --bucket test   (create "test" in the console first)
+#
+# MinIO stopped publishing community images to Docker Hub in 2025 and the project is archived;
+# older images remain on quay.io. Pin the tag you have tested with by setting MINIO_IMAGE, e.g.
+#   $env:MINIO_IMAGE = "quay.io/minio/minio:RELEASE.<date>"
+services:
+  minio:
+    image: ${MINIO_IMAGE:-quay.io/minio/minio}
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-bucketfold-test}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-bucketfold-test-secret}
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 2s
+      timeout: 2s
+      retries: 30

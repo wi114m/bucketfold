@@ -19,13 +19,15 @@
     old (e.g. "vcpkg_host_path_list: Operation REMOVE_DUPLICATES not recognized" with new
     ports, and 404s on msys2 downloads with old ones).
 
-    Triplet x64-windows-static-md: static libraries, dynamic CRT, so there are no extra DLLs to ship.
+    Triplet x64-windows-static: static libraries AND static C runtime (/MT), matching
+    props/Common.props, so the released .exe files run without installing the Visual C++
+    Redistributable.
   -->
   <PropertyGroup>
     <VcpkgRoot>$(BfRoot)external\vcpkg</VcpkgRoot>
     <VcpkgEnableManifest>true</VcpkgEnableManifest>
     <VcpkgUseStatic>true</VcpkgUseStatic>
-    <VcpkgUseMD>true</VcpkgUseMD>
+    <VcpkgUseMD>false</VcpkgUseMD>
   </PropertyGroup>
   <Import Project="$(VcpkgRoot)\scripts\buildsystems\msbuild\vcpkg.props"
           Condition="Exists('$(VcpkgRoot)\scripts\buildsystems\msbuild\vcpkg.props')" />

@@ -93,8 +93,21 @@ Status MountManager::EnsureRegistered(const config::Profile& p) {
     const std::wstring id = SyncRootIdFor(p);
     auto registered = cfapi::IsSyncRootRegistered(id);
     if (!registered) return std::move(registered).error();
-    if (*registered) return {};
-    cfapi::SyncRootInfo info{id, path, DisplayNameFor(p), ExePath() + L",0", Utf8ToWide(kVersion)};
+    const std::wstring icon = ExePath() + L",0";
+    if (*registered) {
+        // Registered by a build in another location (e.g. before installing): point the
+        // navigation pane icon at this program. Registering again updates the entry.
+        auto current = cfapi::GetSyncRootIcon(id);
+        if (!current || CompareStringOrdinal(current->c_str(), -1, icon.c_str(), -1, TRUE) == CSTR_EQUAL) return {};
+        cfapi::SyncRootInfo info{id, path, DisplayNameFor(p), icon, Utf8ToWide(kVersion)};
+        if (auto st = cfapi::RegisterSyncRoot(info); !st) {
+            LogWarn("could not update the registration of '" + p.name + "': " + st.error().ToString());
+        } else {
+            LogInfo("updated sync root registration of '" + p.name + "' (program moved)");
+        }
+        return {};
+    }
+    cfapi::SyncRootInfo info{id, path, DisplayNameFor(p), icon, Utf8ToWide(kVersion)};
     if (auto st = cfapi::RegisterSyncRoot(info); !st) return st;
     LogInfo("registered sync root for profile '" + p.name + "' at " + WideToUtf8(path));
     return {};

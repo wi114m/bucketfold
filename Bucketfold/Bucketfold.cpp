@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -67,6 +68,8 @@ void PrintUsage() {
         "  bucketfold get [--profile <name>] <key> <file> [offset [len]]\n"
         "\n"
         "  bucketfold mount --demo | unmount --demo   standalone demo with test controls\n"
+        "  bucketfold uninstall [--purge]             remove all folder registrations (--purge: also keys,\n"
+        "                                             settings, sync state and logs; buckets are not touched)\n"
         "  bucketfold --version\n"
         "\n"
         "Environment: BF_LOG = debug | info | warn | error\n"
@@ -441,6 +444,31 @@ int CmdUnmountDemo() {
     return 0;
 }
 
+// Used by the uninstaller: removes every Bucketfold sync root of this user (also ones whose
+// profile is gone), so no navigation-pane entries are left pointing at a deleted program.
+// --purge also deletes the stored keys, config, sync state and logs. Buckets are never touched.
+int CmdUninstall(bool purge) {
+    auto ids = cfapi::ListSyncRootIds(L"Bucketfold!");
+    if (!ids) return Fail(ids.error());
+    for (const auto& id : *ids) {
+        if (auto st = cfapi::UnregisterSyncRoot(id); !st) {
+            std::fprintf(stderr, "warning: %s\n", st.error().ToString().c_str());
+        } else {
+            std::printf("Unregistered %s\n", WideToUtf8(id.substr(id.find_last_of(L'!') + 1)).c_str());
+        }
+    }
+    if (!purge) return 0;
+    if (auto cfg = LoadConfig()) {
+        for (const auto& p : cfg->profiles) static_cast<void>(config::DeleteKeys(p.id));
+    }
+    std::error_code ec;
+    std::filesystem::remove(config::DefaultConfigPath(), ec);
+    SetLogFile(L"");  // release the log file before deleting its folder
+    std::filesystem::remove_all(MountManager::DataDirectory(), ec);
+    std::puts("Deleted keys, settings, sync state and logs.");
+    return 0;
+}
+
 int CmdList(IStorageProvider& s3, std::string prefix, bool recursive) {
     ListRequest request;
     request.prefix = std::move(prefix);
@@ -548,6 +576,7 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
     if (cmd == "run") return CmdRun();
+    if (cmd == "uninstall") return CmdUninstall(args.size() == 2 && args[1] == "--purge");
     if (cmd == "mount" && args.size() == 2 && args[1] == "--demo") return CmdMountDemo();
     if (cmd == "unmount" && args.size() == 2 && args[1] == "--demo") return CmdUnmountDemo();
     if (cmd == "profile" && args.size() >= 2) {

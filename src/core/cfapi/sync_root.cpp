@@ -108,6 +108,14 @@ Result<std::vector<std::wstring>> ListSyncRootIds(std::wstring_view providerPref
     }
 }
 
+Result<std::wstring> GetSyncRootIcon(const std::wstring& id) {
+    try {
+        return std::wstring(StorageProviderSyncRootManager::GetSyncRootInformationForId(id).IconResource());
+    } catch (const winrt::hresult_error& e) {
+        return WinRtError("StorageProviderSyncRootManager::GetSyncRootInformationForId", e);
+    }
+}
+
 Result<bool> IsSyncRootRegistered(const std::wstring& id) {
     auto ids = ListSyncRootIds(id);
     if (!ids) return std::move(ids).error();

@@ -29,6 +29,8 @@ std::wstring MakeSyncRootId(std::wstring_view provider, std::wstring_view accoun
 Status RegisterSyncRoot(const SyncRootInfo& info);
 Status UnregisterSyncRoot(const std::wstring& id);
 Result<bool> IsSyncRootRegistered(const std::wstring& id);
+// IconResource of a registered sync root (to notice that the program moved, e.g. after install).
+Result<std::wstring> GetSyncRootIcon(const std::wstring& id);
 Result<std::vector<std::wstring>> ListSyncRootIds(std::wstring_view providerPrefix);
 
 }  // namespace bf::cfapi

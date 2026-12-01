@@ -29,8 +29,18 @@ jobs:
       - name: Build
         run: msbuild Bucketfold.sln /m /nologo /p:Configuration=Release /p:Platform=x64 /p:BfWarningsAsErrors=true
 
-      - name: Test
+      - name: Unit tests
         run: build\x64\Release\BucketfoldTests.exe --gtest_output=xml:build\test-results.xml
+
+      # Integration tests against a real S3 server over HTTP. GitHub's Windows runners cannot run
+      # Linux containers (so no MinIO image); moto runs natively. It does not verify signatures,
+      # which the SigV4 unit tests on AWS's published examples cover.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Integration tests (moto)
+        shell: pwsh
+        run: ./scripts/integration-tests.ps1 -Server moto -Configuration Release
 
       - name: Upload binaries
         uses: actions/upload-artifact@v4

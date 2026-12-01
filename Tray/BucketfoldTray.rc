@@ -24,7 +24,7 @@ BEGIN
     DEFPUSHBUTTON   "Close", IDOK, 258, 178, 62, 14
 END
 
-IDD_PROFILE DIALOGEX 0, 0, 300, 236
+IDD_PROFILE DIALOGEX 0, 0, 300, 246
 STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Profile"
 FONT 9, "Segoe UI"
@@ -33,21 +33,21 @@ BEGIN
     EDITTEXT        IDC_NAME, 124, 8, 166, 13, ES_AUTOHSCROLL
     LTEXT           "Endpoint &URL:", -1, 10, 28, 110, 10
     EDITTEXT        IDC_ENDPOINT, 124, 26, 166, 13, ES_AUTOHSCROLL
-    LTEXT           "e.g. https://s3.eu-central-003.backblazeb2.com, https://<account>.r2.cloudflarestorage.com, http://localhost:9000, demo://", -1, 124, 41, 166, 18
-    LTEXT           "Re&gion:", -1, 10, 64, 110, 10
-    EDITTEXT        IDC_REGION, 124, 62, 166, 13, ES_AUTOHSCROLL
-    LTEXT           "&Bucket:", -1, 10, 82, 110, 10
-    EDITTEXT        IDC_BUCKET, 124, 80, 166, 13, ES_AUTOHSCROLL
-    AUTOCHECKBOX    "&Path-style addressing (MinIO and most S3-compatible services)", IDC_PATHSTYLE, 124, 97, 166, 18, BS_MULTILINE
-    LTEXT           "Access &key ID:", -1, 10, 122, 110, 10
-    EDITTEXT        IDC_ACCESSKEY, 124, 120, 166, 13, ES_AUTOHSCROLL
-    LTEXT           "&Secret access key:", -1, 10, 140, 110, 10
-    EDITTEXT        IDC_SECRET, 124, 138, 166, 13, ES_AUTOHSCROLL | ES_PASSWORD
-    LTEXT           "Keys are stored in Windows Credential Manager.", IDC_KEYHINT, 124, 153, 166, 10
-    LTEXT           "&Trash: keep deleted files (days, 0 = off):", -1, 10, 170, 140, 10
-    EDITTEXT        IDC_TRASHDAYS, 154, 168, 36, 13, ES_NUMBER
-    PUSHBUTTON      "Test &connection", IDC_TEST, 10, 190, 70, 14
-    LTEXT           "", IDC_TESTRESULT, 86, 188, 204, 20
-    DEFPUSHBUTTON   "Save", IDOK, 184, 214, 50, 14
-    PUSHBUTTON      "Cancel", IDCANCEL, 240, 214, 50, 14
+    LTEXT           "e.g. https://s3.eu-central-003.backblazeb2.com, https://<account>.r2.cloudflarestorage.com, http://localhost:9000, demo://", -1, 124, 41, 166, 27
+    LTEXT           "Re&gion:", -1, 10, 74, 110, 10
+    EDITTEXT        IDC_REGION, 124, 72, 166, 13, ES_AUTOHSCROLL
+    LTEXT           "&Bucket:", -1, 10, 92, 110, 10
+    EDITTEXT        IDC_BUCKET, 124, 90, 166, 13, ES_AUTOHSCROLL
+    AUTOCHECKBOX    "&Path-style addressing (MinIO and most S3-compatible services)", IDC_PATHSTYLE, 124, 107, 166, 18, BS_MULTILINE
+    LTEXT           "Access &key ID:", -1, 10, 132, 110, 10
+    EDITTEXT        IDC_ACCESSKEY, 124, 130, 166, 13, ES_AUTOHSCROLL
+    LTEXT           "&Secret access key:", -1, 10, 150, 110, 10
+    EDITTEXT        IDC_SECRET, 124, 148, 166, 13, ES_AUTOHSCROLL | ES_PASSWORD
+    LTEXT           "Keys are stored in Windows Credential Manager.", IDC_KEYHINT, 124, 163, 166, 10
+    LTEXT           "&Trash: keep deleted files (days, 0 = off):", -1, 10, 180, 140, 10
+    EDITTEXT        IDC_TRASHDAYS, 154, 178, 36, 13, ES_NUMBER
+    PUSHBUTTON      "Test &connection", IDC_TEST, 10, 200, 70, 14
+    LTEXT           "", IDC_TESTRESULT, 86, 198, 204, 20
+    DEFPUSHBUTTON   "Save", IDOK, 184, 224, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 240, 224, 50, 14
 END
